@@ -1,0 +1,15 @@
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/bin/Debug/net10.0/GreenMan.Platform.Linux.deps.json
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/bin/Debug/net10.0/GreenMan.Platform.Linux.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/bin/Debug/net10.0/GreenMan.Platform.Linux.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/bin/Debug/net10.0/GreenMan.Core.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/bin/Debug/net10.0/GreenMan.Core.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.csproj.AssemblyReference.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.GeneratedMSBuildEditorConfig.editorconfig
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.AssemblyInfoInputs.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.AssemblyInfo.cs
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.csproj.CoreCompileInputs.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.30032F52.Up2Date
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/refint/GreenMan.Platform.Linux.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/GreenMan.Platform.Linux.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Linux/obj/Debug/net10.0/ref/GreenMan.Platform.Linux.dll

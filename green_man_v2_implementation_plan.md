@@ -1,0 +1,225 @@
+# Green Man v2 — Phased Implementation Plan
+
+**Version:** 2.1.0-draft  
+**Companion Document:** `Architecture.md`  
+**Target Stack:** C#, .NET 10, Avalonia UI (MVVM), Hybrid LLM Backends (Local Ollama / `llama-server` + Cloud APIs)  
+**Target Platforms:** Linux (Ubuntu / X11 & Wayland), Windows (10/11)
+
+---
+
+## 1. Purpose & Methodology
+
+This document breaks **Green Man v2** into small, independently verifiable implementation chunks (1–3 hours each). Every chunk ends with an automated or CLI-runnable **Verification Test Script**.
+
+### Feature Checklist (Existing v1 + New v2 Agent Capabilities)
+
+| Feature | v2 Component | Chunk |
+| :--- | :--- | :--- |
+| Selectable Model (**Local & Cloud**) | `ProviderRouter` (`Ollama` + OpenAI-Compatible/Cloud) | **Chunk 2.1, 4.2** |
+| Input prompt (text) | `PromptInputViewModel` | **Chunk 2.1, 4.1** |
+| Prompt elapsed time & token stats | `Stopwatch` / `ChatResponseMetrics` | **Chunk 2.2, 4.3** |
+| CPU & GPU utilization + temperature | `ISystemTelemetryService` | **Chunk 3.1, 3.2, 4.3** |
+| Selectable workspace folder | `IWorkspaceService` | **Chunk 5.1** |
+| Reading documents & supported file types | `IDocumentReaderService` | **Chunk 5.2** |
+| Pasting text, images, or supported files | Clipboard + Drag-and-Drop Attachment | **Chunk 5.3** |
+| **Assistant Mode** (Window control + multi-step loop) | `AssistantOrchestrator` + `IWindowManager` | **Chunk 6.1, 6.2** |
+| **Web Search & Webpage Fetching** | `IWebSearchService` (`web_search`, `fetch_webpage`) | **Chunk 6.3** |
+| **File Write / Edit / Patch & Shell Execution** | `IFileSystemTool` + `IShellExecutor` | **Chunk 6.4** |
+| Approved actions JSONL recording | `JsonlExporter` + `PiiScrubber` | **Chunk 6.5** |
+| Voice output (TTS) | `ITextToSpeechService` | **Chunk 7.1** |
+| Microphone input (STT) | `ISpeechToTextService` | **Chunk 7.2** |
+
+---
+
+## 2. Chunk Dependency Overview
+
+```mermaid
+flowchart LR
+    P1["Phase 1: Solution Skeleton"]
+    P2["Phase 2: Hybrid LLM & Metrics"]
+    P3["Phase 3: System Telemetry"]
+    P4["Phase 4: Avalonia Shell"]
+    P5["Phase 5: Workspace & Docs"]
+    P6["Phase 6: Agent Tools (Desktop, Web, File I/O, Shell, JSONL)"]
+    P7["Phase 7: Voice & Mic"]
+
+    P1 --> P2 --> P4
+    P1 --> P3 --> P4
+    P4 --> P5 --> P6 --> P7
+```
+
+---
+
+## Phase 1: Solution Skeleton & Core Abstractions
+
+### Chunk 1.1 — Create .NET 10 Solution & Project Structure
+**Goal:** Establish the clean compile-time boundaries defined in `Architecture.md`.
+
+* **Tasks:**
+  1. Create `GreenMan.sln` with:
+     * `src/GreenMan.Core`
+     * `src/GreenMan.Platform.Linux`
+     * `src/GreenMan.Platform.Windows`
+     * `src/GreenMan.Desktop`
+     * `tests/GreenMan.Tests`
+  2. Add core interfaces in `GreenMan.Core/Abstractions/`:
+     * `ILLMProvider.cs`, `ISecretStore.cs`, `ISystemTelemetryService.cs`
+     * `IWorkspaceService.cs`, `IDocumentReaderService.cs`, `IFileSystemTool.cs`
+     * `IWebSearchService.cs`, `IShellExecutor.cs`, `IWindowManager.cs`
+     * `ITextToSpeechService.cs`, `ISpeechToTextService.cs`
+* **Verification Script (`scripts/verify_chunk_1_1.sh`):**
+  ```bash
+  #!/usr/bin/env bash
+  set -e
+  dotnet restore GreenMan.sln
+  dotnet build GreenMan.sln -c Debug --no-restore
+  dotnet test tests/GreenMan.Tests/GreenMan.Tests.csproj --no-build
+  echo "[PASS] Chunk 1.1: Solution builds cleanly and test runner executes."
+  ```
+
+---
+
+## Phase 2: Hybrid LLM Providers (Local + Cloud) & Metrics
+
+### Chunk 2.1 — Local Ollama + Cloud OpenAI-Compatible Providers & Router
+**Goal:** Seamlessly discover and route requests to both local and cloud models.
+
+* **Tasks:**
+  1. Implement `OllamaProvider : ILLMProvider` (`GET /api/tags`, `POST /api/chat`).
+  2. Implement `OpenAICompatibleProvider : ILLMProvider` (`POST /v1/chat/completions` with tool-calling support) covering OpenAI, OpenRouter, Gemini OpenAI-compat, and `llama-server`.
+  3. Implement `ProviderRouter` that resolves model IDs prefixed with source tags (e.g., `local:qwen3-vl:4b-instruct`, `cloud:gpt-4o`).
+  4. Implement `ISecretStore` (OS keyring on Linux/Windows) for API keys—never save secrets in `settings.json`.
+
+### Chunk 2.2 — Prompt Elapsed Time & Response Metrics
+**Goal:** Measure end-to-end latency and token usage across both local and cloud calls.
+
+* **Tasks:**
+  1. Wrap every provider call with `System.Diagnostics.Stopwatch`.
+  2. Return `ChatResponseMetrics` (`ElapsedTime`, `TimeToFirstToken`, `PromptTokens`, `CompletionTokens`, `ProviderType`, `ModelName`).
+* **Verification Test:**
+  ```bash
+  dotnet test tests/GreenMan.Tests --filter "FullyQualifiedName~ProviderRouterTests"
+  ```
+  *Pass criteria:* Routes `local:*` and `cloud:*` requests to the correct mock/live handler, handles missing API keys gracefully, and reports `ElapsedTime > 0ms`.
+
+---
+
+## Phase 3: System Telemetry (CPU & GPU Utilization / Temperature)
+
+### Chunk 3.1 — Linux Telemetry Service (`GreenMan.Platform.Linux`)
+* CPU usage from `/proc/stat`, CPU temp from `/sys/class/thermal/thermal_zone*/temp`.
+* GPU usage & temp from `nvidia-smi` (with AMD/Intel `drm`/`hwmon` fallback).
+
+### Chunk 3.2 — Windows Telemetry Service (`GreenMan.Platform.Windows`)
+* CPU usage via `GetSystemTimes` / `PerformanceCounter`, GPU usage/temp via `nvidia-smi` (safe `"N/A"` fallback).
+
+* **Verification Script:**
+  ```bash
+  dotnet run --project src/GreenMan.Desktop -- --check-telemetry
+  ```
+
+---
+
+## Phase 4: Minimalist Avalonia UI Shell
+
+### Chunk 4.1 — Main Window, Theme & Prompt Input
+* Fluent Light/Dark theme, Markdown chat view, multi-line input (`Enter` to send, `Shift+Enter` for newline).
+
+### Chunk 4.2 — Selectable Model Dropdown (Local/Cloud Badge) & Mode Toggle
+* Model dropdown grouped by `[Local]` and `[Cloud]`.
+* Segmented toggle: **Chat Mode** vs. **Assistant Mode**.
+* Header indicator dot: **Green = Local**, **Blue = Cloud**, **Red = Offline**.
+* Compact **Settings** panel to configure Cloud API Base URL, API Key (stored in `ISecretStore`), Search API key, and **Permission Profile** (`Strict` / `Workspace-Auto`).
+
+### Chunk 4.3 — Compact Telemetry & Elapsed Time Status Bar
+* Footer showing: `Last: 1.42s | CPU: 14% · 49°C | GPU: 8% · 42°C`.
+
+* **Verification Test:**
+  ```bash
+  dotnet run --project src/GreenMan.Desktop -- --smoke-test
+  ```
+
+---
+
+## Phase 5: Workspace Folder, Document Reading & Paste/Attach
+
+### Chunk 5.1 — Selectable Workspace Folder
+* Native folder picker via `TopLevel.StorageProvider.OpenFolderPickerAsync(...)`, persisted in `settings.json`.
+
+### Chunk 5.2 — Document Reader Service (`IDocumentReaderService`)
+* Plain text/code (`.txt`, `.md`, `.json`, `.csv`, `.cs`, `.py`, `.js`, `.ts`, `.html`, `.xml`, `.yaml`, `.log`).
+* Rich docs: `.pdf` (`PdfPig`), `.docx` (`DocumentFormat.OpenXml`).
+* Vision images: `.png`, `.jpg`, `.webp` base64-encoded.
+
+### Chunk 5.3 — Pasting Text, Images, or Supported Files
+* Handle `Ctrl+V` paste and `DragDrop.DropEvent` on prompt input to attach files/images as removable chips above the input box.
+
+* **Verification Test:**
+  ```bash
+  dotnet test tests/GreenMan.Tests --filter "FullyQualifiedName~DocumentReaderTests"
+  ```
+
+---
+
+## Phase 6: Agentic Tools (Desktop, Web, File Write, Shell) & JSONL
+
+### Chunk 6.1 — OS Window Management (`IWindowManager`)
+* **Linux:** `GnomeDBusWindowManager` via `Tmds.DBus` (`greenman-windows@greenman.local`).
+* **Windows:** `Win32WindowManager` via P/Invoke (`EnumWindows`, `SetForegroundWindow`, `MoveWindow`).
+
+### Chunk 6.2 — Multi-Step Assistant Orchestrator & Approval Bar
+* Implement the bounded agent loop (e.g., max 8 tool iterations per prompt) with a **Stop** button to cancel runaway loops.
+* Inline **Approval Bar** showing exact tool name, target path/command, and diff preview (`[Approve]`, `[Reject]`).
+
+### Chunk 6.3 — Web Search & Webpage Fetching (`IWebSearchService`)
+* **Tasks:**
+  1. Implement `web_search(query, max_results)` supporting pluggable backends (e.g., Brave Search API, Tavily, or self-hosted SearXNG).
+  2. Implement `fetch_webpage(url)` using `HttpClient` + lightweight HTML-to-Markdown/text extraction with response truncation and timeout limits.
+
+### Chunk 6.4 — File Read/Write/Patch & Shell Executor (`IFileSystemTool`, `IShellExecutor`)
+* **Tasks:**
+  1. Implement `read_file`, `list_directory`, `search_files`, `write_file`, `patch_file`, and `delete_file`.
+  2. Generate clean unified diffs before executing `write_file` / `patch_file` under **Strict** mode.
+  3. Implement `run_shell_command(command, working_dir, timeout_sec)` using `/bin/bash` (Linux) or `pwsh`/`cmd.exe` (Windows) with stdout/stderr capture and size cap.
+
+### Chunk 6.5 — "Record Approved Actions" JSONL Pipeline
+* Add **Record** toggle in header.
+* Sanitize secrets/PII via `PiiScrubber` and append approved tool-call sequences (local or cloud) to `dataset.jsonl`.
+
+* **Verification Test:**
+  ```bash
+  dotnet test tests/GreenMan.Tests --filter "FullyQualifiedName~ToolExecutionTests|FullyQualifiedName~DatasetExportTests"
+  ```
+  *Pass criteria:* Mocked web search/fetch returns clean Markdown; file patch generates valid diff; unapproved mutating tools never execute; approved tools log sanitized single-line JSONL.
+
+---
+
+## Phase 7: Voice Output (TTS) & Microphone Input (STT)
+
+### Chunk 7.1 — Local Text-to-Speech (`ITextToSpeechService`)
+* Linux: `piper` (with `espeak-ng` fallback). Windows: `System.Speech.Synthesis` or `piper`.
+* Speaker toggle on messages + global **Auto-Speak** setting.
+
+### Chunk 7.2 — Local Microphone Input / Speech-to-Text (`ISpeechToTextService`)
+* Record 16kHz mono `.wav` (`arecord`/`pw-record` on Linux, `NAudio` on Windows).
+* Transcribe via local `whisper.cpp` (or cloud Whisper endpoint when a cloud provider is active).
+
+* **Verification Script:**
+  ```bash
+  dotnet run --project src/GreenMan.Desktop -- --check-audio
+  ```
+
+---
+
+## 3. Master Quick-Verification Checklist
+
+```bash
+# 1. Clean build & run all unit tests
+dotnet test GreenMan.sln -c Release
+
+# 2. Verify self-contained publish for Linux x64
+dotnet publish src/GreenMan.Desktop -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o ./publish/linux-x64
+
+# 3. Verify Windows cross-publish compiles cleanly
+dotnet publish src/GreenMan.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o ./publish/win-x64
+```

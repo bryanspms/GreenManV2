@@ -1,0 +1,39 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v10.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v10.0": {
+      "GreenMan.Platform.Windows/1.0.0": {
+        "dependencies": {
+          "GreenMan.Core": "1.0.0"
+        },
+        "runtime": {
+          "GreenMan.Platform.Windows.dll": {}
+        }
+      },
+      "GreenMan.Core/1.0.0": {
+        "runtime": {
+          "GreenMan.Core.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "GreenMan.Platform.Windows/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "GreenMan.Core/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

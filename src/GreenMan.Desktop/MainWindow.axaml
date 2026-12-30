@@ -1,0 +1,13 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="GreenMan.Desktop.MainWindow"
+        Title="Green Man v2"
+        Width="980" Height="680">
+    <Grid RowDefinitions="Auto,*,Auto" Margin="16">
+        <TextBlock Grid.Row="0" Text="Green Man v2 — Chunk 1.1 Scaffold" FontSize="18" FontWeight="SemiBold" />
+        <Border Grid.Row="1" Margin="0,12" Padding="12" CornerRadius="6" BorderThickness="1" BorderBrush="#44888888">
+            <TextBlock Text="Ready for hybrid local/cloud provider and telemetry wiring." VerticalAlignment="Center" HorizontalAlignment="Center" />
+        </Border>
+        <TextBlock Grid.Row="2" Text="Status: Ready | Mode: Strict | Telemetry: Stub" FontSize="12" Opacity="0.75" />
+    </Grid>
+</Window>

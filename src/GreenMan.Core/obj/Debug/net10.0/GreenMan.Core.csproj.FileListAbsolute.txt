@@ -1,0 +1,11 @@
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/bin/Debug/net10.0/GreenMan.Core.deps.json
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/bin/Debug/net10.0/GreenMan.Core.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/bin/Debug/net10.0/GreenMan.Core.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/GreenMan.Core.GeneratedMSBuildEditorConfig.editorconfig
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/GreenMan.Core.AssemblyInfoInputs.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/GreenMan.Core.AssemblyInfo.cs
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/GreenMan.Core.csproj.CoreCompileInputs.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/GreenMan.Core.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/refint/GreenMan.Core.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/GreenMan.Core.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Core/obj/Debug/net10.0/ref/GreenMan.Core.dll

@@ -1,0 +1,15 @@
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/bin/Debug/net10.0/GreenMan.Platform.Windows.deps.json
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/bin/Debug/net10.0/GreenMan.Platform.Windows.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/bin/Debug/net10.0/GreenMan.Platform.Windows.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/bin/Debug/net10.0/GreenMan.Core.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/bin/Debug/net10.0/GreenMan.Core.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.csproj.AssemblyReference.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.GeneratedMSBuildEditorConfig.editorconfig
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.AssemblyInfoInputs.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.AssemblyInfo.cs
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.csproj.CoreCompileInputs.cache
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.E4DEE1D7.Up2Date
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/refint/GreenMan.Platform.Windows.dll
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/GreenMan.Platform.Windows.pdb
+/mnt/BSP-Main/Development/VisualStudioCode/GreenManV2/src/GreenMan.Platform.Windows/obj/Debug/net10.0/ref/GreenMan.Platform.Windows.dll
