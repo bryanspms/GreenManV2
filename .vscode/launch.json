@@ -1,0 +1,14 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "GreenMan.Desktop (Launch)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build-desktop",
+      "program": "${workspaceFolder}/src/GreenMan.Desktop/bin/Debug/net10.0/GreenMan.Desktop.dll",
+      "cwd": "${workspaceFolder}/src/GreenMan.Desktop",
+      "console": "internalConsole"
+    }
+  ]
+}

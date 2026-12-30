@@ -7,4 +7,7 @@
   <ItemGroup>
     <ProjectReference Include="..\GreenMan.Core\GreenMan.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
+  </ItemGroup>
 </Project>
