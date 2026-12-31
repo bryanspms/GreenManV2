@@ -12,5 +12,7 @@ public record ChatResponseMetrics(
     int CompletionTokens,
     ProviderKind ProviderType,
     string ModelName,
-    string Content = ""
+    string Content = "",
+    double? TokensPerSecond = null,
+    bool IsTokenRateEstimated = false
 );

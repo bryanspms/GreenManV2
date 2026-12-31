@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text;
 using GreenMan.Core.Models;
 using GreenMan.Core.Interfaces;
 
@@ -82,9 +84,117 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
             payload?.Usage?.CompletionTokens ?? 0,
             Kind,
             payload?.Model ?? request.Model,
-            choice?.Message?.Content ?? string.Empty
+            choice?.Message?.Content ?? string.Empty,
+            EstimateTokenRate(payload?.Usage?.CompletionTokens, elapsed),
+            IsTokenRateEstimated: true
         );
     }
+
+    public async Task<ChatResponseMetrics> CompleteStreamingAsync(
+        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(onUpdate);
+        var started = Stopwatch.GetTimestamp();
+        var body = CreateChatRequest(request, null);
+        body.Stream = true;
+        body.StreamOptions = new StreamOptions(true);
+        async Task<HttpResponseMessage> SendAsync()
+        {
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
+            {
+                Content = JsonContent.Create(body, options: JsonOptions)
+            };
+            return await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        }
+
+        using var initialResponse = await SendAsync().ConfigureAwait(false);
+        HttpResponseMessage? retryResponse = null;
+        if (initialResponse.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+        {
+            var detail = await initialResponse.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (detail.Contains("stream_options", StringComparison.OrdinalIgnoreCase))
+            {
+                body.StreamOptions = null;
+                retryResponse = await SendAsync().ConfigureAwait(false);
+            }
+        }
+        using var disposableRetry = retryResponse;
+        var response = retryResponse ?? initialResponse;
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream);
+        var content = new StringBuilder();
+        var data = new StringBuilder();
+        TimeSpan? firstToken = null;
+        int? promptTokens = null, completionTokens = null;
+        string? model = null;
+        var completed = false;
+
+        async Task ProcessEventAsync()
+        {
+            if (data.Length == 0) return;
+            var value = data.ToString();
+            data.Clear();
+            if (value == "[DONE]")
+            {
+                completed = true;
+                return;
+            }
+            using var json = JsonDocument.Parse(value);
+            var root = json.RootElement;
+            if (root.TryGetProperty("error", out var error))
+                throw new HttpRequestException($"Provider stream error: {error}");
+            if (root.TryGetProperty("model", out var modelProperty) && modelProperty.ValueKind == JsonValueKind.String)
+                model = modelProperty.GetString();
+            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                if (usage.TryGetProperty("prompt_tokens", out var prompt) && prompt.ValueKind == JsonValueKind.Number && prompt.TryGetInt32(out var p)) promptTokens = p;
+                if (usage.TryGetProperty("completion_tokens", out var completion) && completion.ValueKind == JsonValueKind.Number && completion.TryGetInt32(out var c)) completionTokens = c;
+            }
+            if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array) return;
+            foreach (var choice in choices.EnumerateArray())
+            {
+                if (!choice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object) continue;
+                foreach (var (name, kind) in new[] { ("reasoning_content", ChatStreamKind.Thinking), ("reasoning", ChatStreamKind.Thinking), ("content", ChatStreamKind.Content) })
+                {
+                    if (name == "reasoning" && delta.TryGetProperty("reasoning_content", out var primary) && primary.ValueKind == JsonValueKind.String) continue;
+                    if (!delta.TryGetProperty(name, out var item) || item.ValueKind != JsonValueKind.String) continue;
+                    var text = item.GetString();
+                    if (string.IsNullOrEmpty(text)) continue;
+                    firstToken ??= Stopwatch.GetElapsedTime(started);
+                    if (kind == ChatStreamKind.Content) content.Append(text);
+                    await onUpdate(new ChatStreamUpdate(kind, text)).ConfigureAwait(false);
+                }
+            }
+        }
+
+        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+        {
+            if (line.Length == 0)
+            {
+                await ProcessEventAsync().ConfigureAwait(false);
+                if (completed) break;
+            }
+            else if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (data.Length > 0) data.Append('\n');
+                data.Append(line.AsSpan(5).TrimStart());
+            }
+        }
+        if (!completed)
+        {
+            await ProcessEventAsync().ConfigureAwait(false);
+            if (!completed) throw new IOException("Provider response stream ended before completion.");
+        }
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        return new ChatResponseMetrics(elapsed, firstToken ?? TimeSpan.Zero, promptTokens ?? 0,
+            completionTokens ?? 0, Kind, model ?? request.Model, content.ToString(),
+            EstimateTokenRate(completionTokens, elapsed), IsTokenRateEstimated: true);
+    }
+
+    private static double? EstimateTokenRate(int? tokens, TimeSpan elapsed) =>
+        tokens is > 0 && elapsed > TimeSpan.Zero ? tokens.Value / elapsed.TotalSeconds : null;
 
     /// <summary>
     /// Sends a chat completion with tool-calling support. Inspect the returned
@@ -116,16 +226,27 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
 
     private Task<HttpResponseMessage> SendChatAsync(LlmRequest request, IReadOnlyList<ToolSpec>? tools, CancellationToken cancellationToken)
     {
-        var body = new ChatCompletionRequest
+        var body = CreateChatRequest(request, tools);
+        return _http.PostAsJsonAsync("v1/chat/completions", body, JsonOptions, cancellationToken);
+    }
+
+    private static ChatCompletionRequest CreateChatRequest(LlmRequest request, IReadOnlyList<ToolSpec>? tools)
+    {
+        return new ChatCompletionRequest
         {
             Model = request.Model,
-            Messages = request.Messages.Select(m => new ChatCompletionMessage(m.Role, m.Content)).ToList(),
+            Messages = request.Messages.Select(m => new ChatCompletionMessage(
+                m.Role,
+                m.Images is { Count: > 0 }
+                    ? (object)new[] { new ChatContentPart("text", m.Content, null) }
+                        .Concat(m.Images.Select(image => new ChatContentPart(
+                            "image_url", null, new ImageUrl($"data:{image.MediaType};base64,{image.Base64Data}")))).ToArray()
+                    : m.Content)).ToList(),
             Tools = tools is { Count: > 0 }
                 ? tools.Select(t => new ChatCompletionTool(t)).ToList()
                 : null,
         };
 
-        return _http.PostAsJsonAsync("v1/chat/completions", body, JsonOptions, cancellationToken);
     }
 
     private static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -165,11 +286,22 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
         [JsonPropertyName("model")] public required string Model { get; init; }
         [JsonPropertyName("messages")] public required List<ChatCompletionMessage> Messages { get; init; }
         [JsonPropertyName("tools")] public List<ChatCompletionTool>? Tools { get; init; }
+        [JsonPropertyName("stream")] public bool? Stream { get; set; }
+        [JsonPropertyName("stream_options")] public StreamOptions? StreamOptions { get; set; }
     }
+
+    private sealed record StreamOptions([property: JsonPropertyName("include_usage")] bool IncludeUsage);
 
     private sealed record ChatCompletionMessage(
         [property: JsonPropertyName("role")] string Role,
-        [property: JsonPropertyName("content")] string? Content);
+        [property: JsonPropertyName("content")] object Content);
+
+    private sealed record ChatContentPart(
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("text")] string? Text,
+        [property: JsonPropertyName("image_url")] ImageUrl? ImageUrl);
+
+    private sealed record ImageUrl([property: JsonPropertyName("url")] string Url);
 
     private sealed record ChatCompletionTool(
         [property: JsonPropertyName("type")] string Type,

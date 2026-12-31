@@ -80,6 +80,17 @@ public sealed class ProviderRouter
     /// Completes a chat request against the provider implied by the model id tag.
     /// </summary>
     public Task<ChatResponseMetrics> CompleteAsync(LlmRequest request, CancellationToken cancellationToken = default)
+        => RouteAsync(request, null, cancellationToken);
+
+    public Task<ChatResponseMetrics> CompleteStreamingAsync(
+        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onUpdate);
+        return RouteAsync(request, onUpdate, cancellationToken);
+    }
+
+    private Task<ChatResponseMetrics> RouteAsync(
+        LlmRequest request, Func<ChatStreamUpdate, Task>? onUpdate, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         if (!TrySplit(request.Model, out var kind, out var bareModelId))
@@ -98,6 +109,8 @@ public sealed class ProviderRouter
             Model = bareModelId,
             Kind = kind,
         };
-        return provider.CompleteAsync(bareRequest, cancellationToken);
+        return onUpdate is null
+            ? provider.CompleteAsync(bareRequest, cancellationToken)
+            : provider.CompleteStreamingAsync(bareRequest, onUpdate, cancellationToken);
     }
 }

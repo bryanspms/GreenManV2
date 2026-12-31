@@ -5,22 +5,39 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Avalonia.Threading;
 using GreenMan.Core.AI;
+using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
 using GreenMan.Platform.Linux;
 using GreenMan.Platform.Windows;
 
 namespace GreenMan.Desktop;
 
-public sealed class ChatEntry
+public sealed class ChatEntry : INotifyPropertyChanged
 {
-    public ChatEntry(string role, string content)
+    private string _content;
+
+    public ChatEntry(string role, string content, ChatMessage? message = null, bool includeInHistory = true)
     {
         Role = role;
-        Content = content;
+        _content = content;
+        Message = message;
+        IncludeInHistory = includeInHistory;
     }
 
+    public event PropertyChangedEventHandler? PropertyChanged;
     public string Role { get; }
-    public string Content { get; }
+    public string Content
+    {
+        get => _content;
+        set
+        {
+            if (_content == value) return;
+            _content = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Content)));
+        }
+    }
+    public ChatMessage? Message { get; set; }
+    public bool IncludeInHistory { get; set; }
     public bool IsUser => Role == "You";
 }
 
@@ -29,15 +46,16 @@ public sealed class UiSettings
     public string CloudApiBase { get; set; } = "https://api.openai.com";
     public string PermissionProfile { get; set; } = "Strict";
     public string ThemeVariant { get; set; } = "Light";
+    public string? WorkspacePath { get; set; }
 }
 
 public sealed class UiSettingsStore
 {
     private readonly string _path;
 
-    public UiSettingsStore()
+    public UiSettingsStore(string? directory = null)
     {
-        var directory = Path.Combine(
+        directory ??= Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "GreenManV2");
         Directory.CreateDirectory(directory);
@@ -75,10 +93,11 @@ public sealed class UiSettingsStore
 
 public sealed class MainViewModel : INotifyPropertyChanged
 {
-    private readonly UiSettingsStore _settingsStore = new();
+    private readonly UiSettingsStore _settingsStore;
+    private readonly IDocumentReaderService _documentReader = new DocumentReaderService();
     private readonly ISecretStore _secretStore;
     private readonly OllamaProvider _localProvider = new();
-    private readonly ProviderRouter _router = new();
+    private readonly ProviderRouter _router;
     private readonly ISystemTelemetry _telemetry;
     private readonly DispatcherTimer _telemetryTimer;
     private UiSettings _settings;
@@ -92,14 +111,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _searchApiKey = string.Empty;
     private string _permissionProfile = "Strict";
     private string _lastElapsed = "Last: --";
+    private string _tokenRate = "Speed: -- tk/s";
+    private bool _isSending;
     private string _cpuText = "CPU: --";
     private string _cpuTemperature = "--";
     private string _gpuText = "GPU: --";
     private string _gpuTemperature = "--";
     private OpenAICompatibleProvider? _cloudProvider;
 
-    public MainViewModel()
+    public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null)
     {
+        _router = router ?? new ProviderRouter();
+        _settingsStore = settingsStore ?? new UiSettingsStore();
         _settings = _settingsStore.Load();
         _cloudApiBase = _settings.CloudApiBase;
         _permissionProfile = _settings.PermissionProfile;
@@ -116,7 +139,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 ? new WindowsSystemTelemetry()
                 : throw new PlatformNotSupportedException("System telemetry supports Linux and Windows.");
 
-        _router.Register(ProviderKind.Local, _localProvider);
+        if (router is null)
+            _router.Register(ProviderKind.Local, _localProvider);
         Models = [];
         Messages = [];
         Messages.Add(new ChatEntry("Assistant", "Green Man is ready."));
@@ -127,15 +151,44 @@ public sealed class MainViewModel : INotifyPropertyChanged
         };
         _telemetryTimer.Tick += (_, _) => _ = RefreshTelemetryAsync();
 
-        _ = InitializeAsync();
-        _ = RefreshTelemetryAsync();
-        _telemetryTimer.Start();
+        if (startBackground)
+        {
+            _ = InitializeAsync();
+            _ = RefreshTelemetryAsync();
+            _telemetryTimer.Start();
+        }
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public ObservableCollection<string> Models { get; }
     public ObservableCollection<ChatEntry> Messages { get; }
+    public ObservableCollection<DocumentReadResult> Attachments { get; } = [];
+    public string WorkspaceLabel => string.IsNullOrEmpty(_settings.WorkspacePath)
+        ? "Choose workspace" : _settings.WorkspacePath;
+
+    public void SetWorkspace(string path)
+    {
+        if (!Directory.Exists(path))
+            throw new DirectoryNotFoundException($"Workspace not found: {path}");
+        _settings.WorkspacePath = path;
+        _settingsStore.Save(_settings);
+        OnPropertyChanged(nameof(WorkspaceLabel));
+    }
+
+    public async Task AttachFileAsync(string path)
+    {
+        Attachments.Add(await _documentReader.ReadAsync(path));
+    }
+
+    public void AttachImage(byte[] bytes, string mediaType)
+    {
+        if (bytes.Length > DocumentReaderService.MaxFileBytes)
+            throw new InvalidDataException("Image exceeds the 20 MB attachment limit.");
+        Attachments.Add(new DocumentReadResult("Pasted image", Convert.ToBase64String(bytes), mediaType));
+    }
+
+    public void ReportAttachmentError(string message) => Messages.Add(new ChatEntry("System", message));
 
     public string Prompt
     {
@@ -222,6 +275,24 @@ public sealed class MainViewModel : INotifyPropertyChanged
         get => _lastElapsed;
         private set => SetField(ref _lastElapsed, value);
     }
+
+    public string TokenRate
+    {
+        get => _tokenRate;
+        private set => SetField(ref _tokenRate, value);
+    }
+
+    public bool IsSending
+    {
+        get => _isSending;
+        private set
+        {
+            if (SetField(ref _isSending, value))
+                OnPropertyChanged(nameof(CanSend));
+        }
+    }
+
+    public bool CanSend => !IsSending;
 
     public string CpuText
     {
@@ -315,13 +386,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public async Task SendPromptAsync()
     {
+        if (IsSending) return;
         var prompt = Prompt.Trim();
-        if (string.IsNullOrEmpty(prompt))
+        if (string.IsNullOrEmpty(prompt) && Attachments.Count == 0)
         {
             return;
         }
 
-        Messages.Add(new ChatEntry("You", prompt));
+        var attachments = Attachments.ToArray();
+        var message = AttachmentMessageBuilder.Create(prompt, attachments);
+        var display = prompt + (attachments.Length == 0 ? "" : "\n" + string.Join(", ", attachments.Select(a => a.FileName)));
+        Messages.Add(new ChatEntry("You", display, message));
+        Attachments.Clear();
         Prompt = string.Empty;
 
         if (!_router.TryResolveProvider(SelectedModel, out _))
@@ -333,33 +409,69 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
 
         var stopwatch = Stopwatch.StartNew();
+        IsSending = true;
+        TokenRate = "Speed: -- tk/s";
+        var activity = new ChatEntry("Activity", "Waiting for the model...", includeInHistory: false);
+        Messages.Add(activity);
+        ChatEntry? currentSegment = null;
+        ChatEntry? firstAnswer = null;
+        ChatStreamKind? previousKind = null;
         try
         {
             var history = Messages
-                .Where(m => m.Role == "You" || m.Role == "Assistant")
-                .Select(m => new ChatMessage(m.Role == "You" ? "user" : "assistant", m.Content))
+                .Where(m => m.IncludeInHistory && (m.Role == "You" || m.Role == "Assistant"))
+                .Select(m => m.Message ?? new ChatMessage(m.Role == "You" ? "user" : "assistant", m.Content))
                 .ToList();
 
-            var response = await _router.CompleteAsync(
+            var response = await _router.CompleteStreamingAsync(
                 new LlmRequest(
                     SelectedModel,
                     history,
                     SelectedModel.StartsWith("local:", StringComparison.OrdinalIgnoreCase)
                         ? ProviderKind.Local
-                        : ProviderKind.Cloud));
+                        : ProviderKind.Cloud),
+                async update => await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (previousKind != update.Kind)
+                    {
+                        currentSegment = new ChatEntry(
+                            update.Kind == ChatStreamKind.Thinking ? "Thinking" : "Assistant",
+                            string.Empty, includeInHistory: false);
+                        Messages.Add(currentSegment);
+                        previousKind = update.Kind;
+                        if (update.Kind == ChatStreamKind.Content)
+                            firstAnswer ??= currentSegment;
+                    }
+                    currentSegment!.Content += update.Text;
+                    activity.Content = update.Kind == ChatStreamKind.Thinking ? "Model is thinking..." : "Receiving response...";
+                }));
 
-            Messages.Add(new ChatEntry(
-                "Assistant",
-                string.IsNullOrWhiteSpace(response.Content) ? response.ModelName : response.Content));
+            if (firstAnswer is not null)
+            {
+                firstAnswer.Message = new ChatMessage("assistant", response.Content);
+                firstAnswer.IncludeInHistory = true;
+            }
+            else
+            {
+                Messages.Add(new ChatEntry("System", "The model returned no response text.", includeInHistory: false));
+            }
+            activity.Content = "Response complete.";
             LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
+            TokenRate = response.TokensPerSecond is double rate
+                ? $"Speed: {(response.IsTokenRateEstimated ? "~" : "")}{rate:F1} tk/s"
+                : "Speed: -- tk/s";
             UpdateStatusForSelection();
         }
         catch (Exception ex)
         {
-            Messages.Add(new ChatEntry("Assistant", $"Request failed: {ex.Message}"));
+            activity.Content = $"Request failed: {ex.Message}";
             Status = "Offline";
             StatusColor = "#D92D20";
             LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
+        }
+        finally
+        {
+            IsSending = false;
         }
     }
 

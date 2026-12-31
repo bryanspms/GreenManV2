@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text;
 using GreenMan.Core.Models;
 using GreenMan.Core.Interfaces;
 
@@ -67,7 +68,9 @@ public sealed class OllamaProvider : ILlmProvider
         ArgumentNullException.ThrowIfNull(request);
 
         var stopwatch = Stopwatch.GetTimestamp();
-        using var response = await _http.PostAsJsonAsync("api/chat", new OllamaChatRequest(request.Model, request.Messages, Stream: false), JsonOptions, cancellationToken)
+        var messages = request.Messages.Select(m => new OllamaRequestMessage(
+            m.Role, m.Content, m.Images?.Select(image => image.Base64Data).ToArray())).ToArray();
+        using var response = await _http.PostAsJsonAsync("api/chat", new OllamaChatRequest(request.Model, messages, Stream: false), JsonOptions, cancellationToken)
             .ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
@@ -84,9 +87,64 @@ public sealed class OllamaProvider : ILlmProvider
             payload?.EvalCount ?? 0,
             Kind,
             model,
-            content
+            content,
+            GetTokenRate(payload?.EvalCount, payload?.EvalDuration)
         );
     }
+
+    public async Task<ChatResponseMetrics> CompleteStreamingAsync(
+        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(onUpdate);
+        var started = Stopwatch.GetTimestamp();
+        var messages = request.Messages.Select(m => new OllamaRequestMessage(
+            m.Role, m.Content, m.Images?.Select(image => image.Base64Data).ToArray())).ToArray();
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "api/chat")
+        {
+            Content = JsonContent.Create(new OllamaChatRequest(request.Model, messages, Stream: true), options: JsonOptions)
+        };
+        using var response = await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream);
+        var content = new StringBuilder();
+        TimeSpan? firstToken = null;
+        OllamaChatResponse? final = null;
+        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            using var json = JsonDocument.Parse(line);
+            if (json.RootElement.TryGetProperty("error", out var error))
+                throw new HttpRequestException($"Ollama stream error: {error.GetString()}");
+            var chunk = json.RootElement.Deserialize<OllamaChatResponse>(JsonOptions)
+                ?? throw new JsonException("Ollama returned an empty stream item.");
+            if (!string.IsNullOrEmpty(chunk.Message?.Thinking))
+            {
+                firstToken ??= Stopwatch.GetElapsedTime(started);
+                await onUpdate(new ChatStreamUpdate(ChatStreamKind.Thinking, chunk.Message.Thinking)).ConfigureAwait(false);
+            }
+            if (!string.IsNullOrEmpty(chunk.Message?.Content))
+            {
+                firstToken ??= Stopwatch.GetElapsedTime(started);
+                content.Append(chunk.Message.Content);
+                await onUpdate(new ChatStreamUpdate(ChatStreamKind.Content, chunk.Message.Content)).ConfigureAwait(false);
+            }
+            if (chunk.Done)
+            {
+                final = chunk;
+                break;
+            }
+        }
+        if (final is null)
+            throw new IOException("Ollama response stream ended before completion.");
+        return new ChatResponseMetrics(Stopwatch.GetElapsedTime(started), firstToken ?? TimeSpan.Zero,
+            final.PromptEvalCount ?? 0, final.EvalCount ?? 0, Kind, final.Model ?? request.Model,
+            content.ToString(), GetTokenRate(final.EvalCount, final.EvalDuration));
+    }
+
+    private static double? GetTokenRate(int? tokens, long? durationNanoseconds) =>
+        tokens is > 0 && durationNanoseconds is > 0 ? tokens.Value * 1_000_000_000d / durationNanoseconds.Value : null;
 
     private static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
@@ -122,18 +180,26 @@ public sealed class OllamaProvider : ILlmProvider
 
     private sealed record OllamaChatRequest(
         [property: JsonPropertyName("model")] string Model,
-        [property: JsonPropertyName("messages")] IReadOnlyList<ChatMessage> Messages,
+        [property: JsonPropertyName("messages")] IReadOnlyList<OllamaRequestMessage> Messages,
         [property: JsonPropertyName("stream")] bool Stream);
+
+    private sealed record OllamaRequestMessage(
+        [property: JsonPropertyName("role")] string Role,
+        [property: JsonPropertyName("content")] string Content,
+        [property: JsonPropertyName("images"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Images);
 
     private sealed record OllamaChatResponse(
         [property: JsonPropertyName("model")] string? Model,
         [property: JsonPropertyName("message")] OllamaChatMessage? Message,
         [property: JsonPropertyName("prompt_eval_count")] int? PromptEvalCount,
-        [property: JsonPropertyName("eval_count")] int? EvalCount);
+        [property: JsonPropertyName("eval_count")] int? EvalCount,
+        [property: JsonPropertyName("eval_duration")] long? EvalDuration,
+        [property: JsonPropertyName("done")] bool Done);
 
     private sealed record OllamaChatMessage(
         [property: JsonPropertyName("role")] string? Role,
-        [property: JsonPropertyName("content")] string? Content);
+        [property: JsonPropertyName("content")] string? Content,
+        [property: JsonPropertyName("thinking")] string? Thinking);
 
     private sealed record OllamaErrorResponse(
         [property: JsonPropertyName("error")] string? Error);

@@ -160,6 +160,104 @@ public sealed class OpenAICompatibleProviderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CompleteAsync_Sends_Image_As_Data_Url()
+    {
+        string? body = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            body = reader.ReadToEnd();
+            return (200, """{"model":"vision","choices":[{"message":{"content":"ok"}}]}""");
+        };
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        await provider.CompleteAsync(new LlmRequest("vision",
+            [new ChatMessage("user", "describe", [new ChatImage("image/png", "YWJj")])]));
+
+        using var json = JsonDocument.Parse(body!);
+        var content = json.RootElement.GetProperty("messages")[0].GetProperty("content");
+        Assert.Equal("describe", content[0].GetProperty("text").GetString());
+        Assert.Equal("data:image/png;base64,YWJj", content[1].GetProperty("image_url").GetProperty("url").GetString());
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Reports_Updates_And_Estimated_Rate()
+    {
+        string? sent = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            sent = reader.ReadToEnd();
+            return (200, """
+                data: {"model":"test","choices":[{"delta":{"reasoning_content":"Checking.","content":"Hello "}}]}
+
+                data: {"choices":[{"delta":{"content":"world"}}]}
+
+                data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8}}
+
+                data: [DONE]
+
+
+                """);
+        };
+        var updates = new List<ChatStreamUpdate>();
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        var response = await provider.CompleteStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "hi")]),
+            update => { updates.Add(update); return Task.CompletedTask; });
+
+        using var requestJson = JsonDocument.Parse(sent!);
+        Assert.True(requestJson.RootElement.GetProperty("stream").GetBoolean());
+        Assert.True(requestJson.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
+        Assert.Equal([ChatStreamKind.Thinking, ChatStreamKind.Content, ChatStreamKind.Content], updates.Select(u => u.Kind));
+        Assert.Equal("Hello world", response.Content);
+        Assert.Equal(8, response.CompletionTokens);
+        Assert.True(response.TokensPerSecond > 0);
+        Assert.True(response.IsTokenRateEstimated);
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Leaves_Rate_Unavailable_Without_Usage()
+    {
+        _handler = _ => (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n");
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        var result = await provider.CompleteStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "hi")]), _ => Task.CompletedTask);
+        Assert.Equal("ok", result.Content);
+        Assert.Null(result.TokensPerSecond);
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Rejects_Incomplete_Stream()
+    {
+        _handler = _ => (200, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        await Assert.ThrowsAsync<IOException>(() => provider.CompleteStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "hi")]), _ => Task.CompletedTask));
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Retries_Without_Unsupported_Usage_Option()
+    {
+        var bodies = new List<string>();
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            bodies.Add(reader.ReadToEnd());
+            return bodies.Count == 1
+                ? (400, """{"error":{"message":"stream_options is not supported"}}""")
+                : (200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n");
+        };
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        var response = await provider.CompleteStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "hi")]), _ => Task.CompletedTask);
+        Assert.Equal("ok", response.Content);
+        Assert.Null(response.TokensPerSecond);
+        Assert.Equal(2, bodies.Count);
+        Assert.Contains("stream_options", bodies[0]);
+        Assert.DoesNotContain("stream_options", bodies[1]);
+    }
+
+    [Fact]
     public async Task CompleteAsync_Surfaces_Provider_Error_Body()
     {
         _handler = _ => (401, """{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}""");

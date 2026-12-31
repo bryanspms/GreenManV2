@@ -133,6 +133,8 @@ flowchart LR
 
 ### Chunk 4.3 — Compact Telemetry & Elapsed Time Status Bar
 * Footer showing: `Last: 1.42s | CPU: 14% · 49°C | GPU: 8% · 42°C`.
+* Show generation speed in `tk/s` when token usage is available. Ollama uses generation duration; OpenAI-compatible providers show an approximate end-to-end rate marked `~`. Unavailable rates display `--`.
+* Stream response and provider-supplied thinking updates into the conversation as they arrive. Tool activity remains dependent on the Phase 6 orchestrator.
 
 * **Verification Test:**
   ```bash
@@ -153,6 +155,8 @@ flowchart LR
 
 ### Chunk 5.3 — Pasting Text, Images, or Supported Files
 * Handle `Ctrl+V` paste and `DragDrop.DropEvent` on prompt input to attach files/images as removable chips above the input box.
+* Attachments are limited to 20 MB per file. Text and extracted document contents are sent with the prompt; images are sent to vision-capable providers. Clipboard image support depends on the platform's advertised formats; images can also be attached as files.
+* Linux external file-manager drag-and-drop is unavailable with Avalonia 11's X11 backend (including XWayland). Use **Attach files...** instead; a future Avalonia upgrade is needed for native cross-application drops.
 
 * **Verification Test:**
   ```bash

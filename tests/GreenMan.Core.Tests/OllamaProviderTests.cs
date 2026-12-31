@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using GreenMan.Core.AI;
 using GreenMan.Core.Interfaces;
 using Xunit;
@@ -13,6 +14,7 @@ public sealed class OllamaProviderTests : IAsyncLifetime
     private readonly CancellationTokenSource _cts = new();
     private Func<HttpListenerRequest, (int Status, string Body)> _handler =
         _ => (200, "{}");
+    private Func<HttpListenerContext, Task>? _streamHandler;
     private readonly Task _serverLoop;
 
     public OllamaProviderTests()
@@ -53,6 +55,11 @@ public sealed class OllamaProviderTests : IAsyncLifetime
                 return;
             }
 
+            if (_streamHandler is not null)
+            {
+                await _streamHandler(context);
+                continue;
+            }
             var (status, body) = _handler(context.Request);
             var bytes = Encoding.UTF8.GetBytes(body);
             context.Response.StatusCode = status;
@@ -119,6 +126,97 @@ public sealed class OllamaProviderTests : IAsyncLifetime
         Assert.Contains("qwen3-vl:4b-instruct", sentBody, StringComparison.Ordinal);
         Assert.Contains("\"role\":\"user\"", sentBody!.Replace(" ", string.Empty), StringComparison.Ordinal);
         Assert.Contains("\"stream\":false", sentBody.Replace(" ", string.Empty), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_Sends_Image_As_Ollama_Base64()
+    {
+        string? body = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            body = reader.ReadToEnd();
+            return (200, """{"model":"vision","message":{"content":"ok"}}""");
+        };
+        var provider = new OllamaProvider(BaseAddress);
+        await provider.CompleteAsync(new LlmRequest("vision",
+            [new ChatMessage("user", "describe", [new ChatImage("image/png", "YWJj")])]));
+
+        using var json = JsonDocument.Parse(body!);
+        var message = json.RootElement.GetProperty("messages")[0];
+        Assert.Equal("describe", message.GetProperty("content").GetString());
+        Assert.Equal("YWJj", message.GetProperty("images")[0].GetString());
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Reports_Thinking_Content_And_Measured_Rate()
+    {
+        string? sent = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            sent = reader.ReadToEnd();
+            return (200, """
+                {"model":"vision","message":{"thinking":"Checking."},"done":false}
+                {"model":"vision","message":{"content":"Hello "},"done":false}
+                {"model":"vision","message":{"content":"world"},"done":false}
+                {"model":"vision","done":true,"prompt_eval_count":12,"eval_count":10,"eval_duration":2000000000}
+
+                """);
+        };
+        var updates = new List<ChatStreamUpdate>();
+        var provider = new OllamaProvider(BaseAddress);
+        var response = await provider.CompleteStreamingAsync(
+            new LlmRequest("vision", [new ChatMessage("user", "hi")]),
+            update => { updates.Add(update); return Task.CompletedTask; });
+
+        using var requestJson = JsonDocument.Parse(sent!);
+        Assert.True(requestJson.RootElement.GetProperty("stream").GetBoolean());
+        Assert.Equal([ChatStreamKind.Thinking, ChatStreamKind.Content, ChatStreamKind.Content], updates.Select(u => u.Kind));
+        Assert.Equal("Hello world", response.Content);
+        Assert.Equal(5d, response.TokensPerSecond);
+        Assert.False(response.IsTokenRateEstimated);
+        Assert.Equal(12, response.PromptTokens);
+        Assert.True(response.TimeToFirstToken > TimeSpan.Zero);
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Reports_Content_Before_Response_Completes()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _streamHandler = async context =>
+        {
+            context.Response.SendChunked = true;
+            await using var writer = new StreamWriter(context.Response.OutputStream);
+            await writer.WriteLineAsync("""{"message":{"content":"first"},"done":false}""");
+            await writer.FlushAsync();
+            await release.Task;
+            await writer.WriteLineAsync("""{"message":{"content":"second"},"done":true,"eval_count":2,"eval_duration":1000000000}""");
+        };
+        var provider = new OllamaProvider(BaseAddress);
+        var task = provider.CompleteStreamingAsync(new LlmRequest("test", [new ChatMessage("user", "hi")]),
+            update => { received.TrySetResult(); return Task.CompletedTask; });
+        try
+        {
+            await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(task.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        Assert.Equal("firstsecond", (await task).Content);
+    }
+
+    [Fact]
+    public async Task CompleteStreamingAsync_Rejects_Incomplete_Stream()
+    {
+        _handler = _ => (200, "{\"message\":{\"content\":\"partial\"},\"done\":false}\n");
+        var provider = new OllamaProvider(BaseAddress);
+        await Assert.ThrowsAsync<IOException>(() => provider.CompleteStreamingAsync(
+            new LlmRequest("vision", [new ChatMessage("user", "hi")]),
+            _ => Task.CompletedTask));
     }
 
     [Fact]
