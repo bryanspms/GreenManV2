@@ -1,0 +1,137 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using GreenMan.Core.AI;
+using GreenMan.Core.Interfaces;
+using Xunit;
+
+namespace GreenMan.Core.Tests;
+
+public sealed class OllamaProviderTests : IAsyncLifetime
+{
+    private readonly HttpListener _listener = new();
+    private readonly CancellationTokenSource _cts = new();
+    private Func<HttpListenerRequest, (int Status, string Body)> _handler =
+        _ => (200, "{}");
+    private readonly Task _serverLoop;
+
+    public OllamaProviderTests()
+    {
+        var port = GetFreePort();
+        _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        _listener.Start();
+        _serverLoop = Task.Run(ServerLoopAsync);
+        BaseAddress = new Uri($"http://127.0.0.1:{port}");
+    }
+
+    private Uri BaseAddress { get; }
+
+    private static int GetFreePort()
+    {
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+
+    private async Task ServerLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            HttpListenerContext context;
+            try
+            {
+                context = await _listener.GetContextAsync().WaitAsync(_cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                return;
+            }
+
+            var (status, body) = _handler(context.Request);
+            var bytes = Encoding.UTF8.GetBytes(body);
+            context.Response.StatusCode = status;
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength64 = bytes.Length;
+            await context.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
+            context.Response.Close();
+        }
+    }
+
+    public Task DisposeAsync()
+    {
+        _cts.Cancel();
+        _listener.Close();
+        return Task.CompletedTask;
+    }
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    [Fact]
+    public async Task ListModelsAsync_Parses_Model_Names_From_Tags()
+    {
+        _handler = req =>
+        {
+            Assert.Equal("/api/tags", req.Url?.AbsolutePath);
+            Assert.Equal("GET", req.HttpMethod);
+            return (200, """{"models":[{"name":"qwen3-vl:4b-instruct"},{"name":"llama3.2:1b"}]}""");
+        };
+
+        var provider = new OllamaProvider(BaseAddress);
+        var models = await provider.ListModelsAsync();
+
+        Assert.Equal(["qwen3-vl:4b-instruct", "llama3.2:1b"], models);
+        Assert.Equal(ProviderKind.Local, provider.Kind);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_Posts_Chat_Request_And_Returns_Response()
+    {
+        string? sentBody = null;
+        _handler = req =>
+        {
+            Assert.Equal("/api/chat", req.Url?.AbsolutePath);
+            Assert.Equal("POST", req.HttpMethod);
+            using var reader = new StreamReader(req.GetBodyStream());
+            sentBody = reader.ReadToEnd();
+            return (200, """{"model":"qwen3-vl:4b-instruct","message":{"role":"assistant","content":"pong"}}""");
+        };
+
+        var provider = new OllamaProvider(BaseAddress);
+        var request = new LlmRequest(
+            "qwen3-vl:4b-instruct",
+            new[] { new ChatMessage("user", "ping") });
+
+        var response = await provider.CompleteAsync(request);
+
+        Assert.Equal("qwen3-vl:4b-instruct", response.ModelName);
+        Assert.Equal(ProviderKind.Local, response.ProviderType);
+        Assert.True(response.ElapsedTime >= TimeSpan.Zero);
+        Assert.Equal(ProviderKind.Local, response.ProviderType);
+        Assert.Contains("qwen3-vl:4b-instruct", sentBody, StringComparison.Ordinal);
+        Assert.Contains("\"role\":\"user\"", sentBody!.Replace(" ", string.Empty), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_Surfaces_Ollama_Error_Body()
+    {
+        _handler = _ => (404, """{"error":"model 'nope' not found"}""");
+
+        var provider = new OllamaProvider(BaseAddress);
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            provider.CompleteAsync(new LlmRequest("nope", [new ChatMessage("user", "hi")])));
+
+        Assert.Contains("model 'nope' not found", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, ex.StatusCode);
+    }
+}
+
+internal static class OllamaProviderTestExtensions
+{
+    public static Stream GetBodyStream(this HttpListenerRequest request) => request.InputStream;
+}

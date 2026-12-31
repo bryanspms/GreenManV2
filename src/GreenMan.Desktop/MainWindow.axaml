@@ -1,13 +1,45 @@
-<Window xmlns="https://github.com/avaloniaui"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls"
+        xmlns:local="clr-namespace:GreenMan.Desktop;assembly=GreenMan.Desktop"
         x:Class="GreenMan.Desktop.MainWindow"
-        Title="Green Man v2"
-        Width="980" Height="680">
-    <Grid RowDefinitions="Auto,*,Auto" Margin="16">
-        <TextBlock Grid.Row="0" Text="Green Man v2 — Chunk 1.1 Scaffold" FontSize="18" FontWeight="SemiBold" />
-        <Border Grid.Row="1" Margin="0,12" Padding="12" CornerRadius="6" BorderThickness="1" BorderBrush="#44888888">
-            <TextBlock Text="Ready for hybrid local/cloud provider and telemetry wiring." VerticalAlignment="Center" HorizontalAlignment="Center" />
-        </Border>
-        <TextBlock Grid.Row="2" Text="Status: Ready | Mode: Strict | Telemetry: Stub" FontSize="12" Opacity="0.75" />
+        Title="GreenMan"
+        Width="800"
+        Height="600">
+    <Grid>
+        <!-- Header with model dropdown, mode toggle, and status indicator -->
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header Row -->
+        <Grid Grid.Row="0">
+            <!-- Model Dropdown -->
+            <local:ModelDropdown />
+            <!-- Mode Toggle -->
+            <local:ModeToggle Grid.Column="1" />
+            <!-- Status Indicator -->
+            <local:StatusIndicator Grid.Column="2" />
+            <!-- Settings Panel -->
+            <local:SettingsPanel Grid.Column="3" />
+        </Grid>
+
+        <!-- Main Content Row -->
+        <Grid Grid.Row="1">
+            <!-- Markdown chat view -->
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <!-- Chat messages -->
+                    <TextBlock Text="This is a sample message" />
+                    <!-- Add more messages as needed -->
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Status Bar Row -->
+        <Grid Grid.Row="2">
+            <local:TelemetryStatusBar />
+        </Grid>
     </Grid>
 </Window>
