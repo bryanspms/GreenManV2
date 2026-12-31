@@ -1,13 +1,223 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:GreenMan.Desktop;assembly=GreenMan.Desktop"
         x:Class="GreenMan.Desktop.MainWindow"
-        Title="Green Man v2"
-        Width="980" Height="680">
-    <Grid RowDefinitions="Auto,*,Auto" Margin="16">
-        <TextBlock Grid.Row="0" Text="Green Man v2 — Chunk 1.1 Scaffold" FontSize="18" FontWeight="SemiBold" />
-        <Border Grid.Row="1" Margin="0,12" Padding="12" CornerRadius="6" BorderThickness="1" BorderBrush="#44888888">
-            <TextBlock Text="Ready for hybrid local/cloud provider and telemetry wiring." VerticalAlignment="Center" HorizontalAlignment="Center" />
+        Title="GreenMan"
+        Width="960"
+        Height="720"
+        MinWidth="720"
+        MinHeight="480">
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="SettingsPanelBackground" Color="#FFFFFF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="SettingsPanelBackground" Color="#242424" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+    <Grid RowDefinitions="64,* ,42">
+        <Border Grid.Row="0" BorderThickness="0,0,0,1"
+                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto,Auto" Margin="16,12">
+                <ComboBox x:Name="ModelDropdown"
+                          Grid.Column="0"
+                          Width="270"
+                          ItemsSource="{Binding Models}"
+                          SelectedItem="{Binding SelectedModel, Mode=TwoWay}"
+                          ToolTip.Tip="Local and cloud models" />
+
+                <Border Grid.Column="1" Margin="12,0,0,0" CornerRadius="8"
+                        BorderThickness="1"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="ChatModeButton" Height="36" Padding="12,6" Content="Chat" />
+                        <Button x:Name="AssistantModeButton" Height="36" Padding="12,6" Content="Assistant" />
+                    </StackPanel>
+                </Border>
+
+                <CheckBox Grid.Column="3" Content="Record" IsChecked="{Binding RecordApprovedActions, Mode=TwoWay}"
+                          IsEnabled="{Binding CanSend}" ToolTip.Tip="{Binding RecordTooltip}"
+                          VerticalAlignment="Center" Margin="0,0,12,0" />
+                <StackPanel Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <Ellipse Width="10" Height="10" Fill="{Binding StatusColor}" Margin="0,0,8,0" />
+                    <TextBlock Text="{Binding StatusText}" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <Button x:Name="ThemeButton" Grid.Column="5" Height="36" Content="Theme" Margin="0,0,8,0" />
+                <Button x:Name="SettingsButton" Grid.Column="6" Height="36" Content="Settings" />
+            </Grid>
         </Border>
-        <TextBlock Grid.Row="2" Text="Status: Ready | Mode: Strict | Telemetry: Stub" FontSize="12" Opacity="0.75" />
+
+        <Grid Grid.Row="1" RowDefinitions="*,Auto">
+            <ScrollViewer x:Name="ChatScrollViewer" Grid.Row="0" Padding="24,18">
+                <ItemsControl ItemsSource="{Binding Messages}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border MaxWidth="720"
+                                    Margin="0,0,0,12"
+                                    Padding="14,10"
+                                    CornerRadius="12"
+                                    HorizontalAlignment="Stretch"
+                                    Background="{DynamicResource ControlFillColorSecondaryBrush}">
+                                <StackPanel>
+                                    <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,4">
+                                        <TextBlock Text="{Binding Role}" FontSize="11" Opacity="0.65" />
+                                        <Button Grid.Column="1" Content="{Binding SpeakLabel}"
+                                                IsVisible="{Binding CanSpeak}" Tag="{Binding}"
+                                                Click="ToggleSpeech" Padding="6,1" />
+                                    </Grid>
+                                    <SelectableTextBlock Text="{Binding Content}"
+                                                         TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+
+            <Border Grid.Row="1" BorderThickness="0,1,0,0"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto,Auto,Auto" Margin="24,12">
+                    <Border Grid.Row="0" Grid.ColumnSpan="3" IsVisible="{Binding IsApprovalVisible}"
+                            BorderThickness="1" BorderBrush="Orange" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+                        <Grid ColumnDefinitions="*,Auto,Auto">
+                            <TextBox Grid.Column="0" Text="{Binding ApprovalText}" IsReadOnly="True"
+                                     AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="180"
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                            <Button x:Name="ApproveButton" Grid.Column="1" Content="Approve" Margin="8,0,0,0" />
+                            <Button x:Name="RejectButton" Grid.Column="2" Content="Reject" Margin="8,0,0,0" />
+                        </Grid>
+                    </Border>
+                    <StackPanel Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal" Margin="0,0,0,8">
+                        <Button x:Name="WorkspaceButton" Content="Workspace..." Margin="0,0,8,0" />
+                        <TextBlock Text="{Binding WorkspaceLabel}" TextTrimming="CharacterEllipsis"
+                                   MaxWidth="440" VerticalAlignment="Center" />
+                        <Button x:Name="AttachButton" Content="Attach files..." Margin="12,0,0,0" />
+                        <Button x:Name="MicrophoneButton" Content="{Binding MicrophoneLabel}"
+                                IsEnabled="{Binding CanUseMicrophone}" Margin="12,0,0,0"
+                                ToolTip.Tip="Record locally, then transcribe into the prompt" />
+                    </StackPanel>
+                    <ItemsControl Grid.Row="2" Grid.ColumnSpan="3" ItemsSource="{Binding Attachments}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderThickness="1" BorderBrush="Gray" CornerRadius="6" Padding="6,2" Margin="0,0,6,6">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding FileName}" VerticalAlignment="Center" />
+                                        <Button Content="×" Padding="6,0" Margin="4,0,0,0"
+                                                Tag="{Binding}" Click="RemoveAttachment" />
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBox x:Name="PromptInput"
+                             Grid.Row="3"
+                             Grid.Column="0"
+                             DragDrop.AllowDrop="True"
+                             Height="72"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             Watermark="Ask Green Man..."
+                             Text="{Binding Prompt, Mode=TwoWay}" />
+                    <Button x:Name="SendButton"
+                            Grid.Row="3"
+                            Grid.Column="1"
+                            Height="72"
+                            MinWidth="90"
+                            Margin="12,0,0,0"
+                            Content="Send"
+                            IsEnabled="{Binding CanSend}"
+                            HorizontalContentAlignment="Center"
+                            VerticalContentAlignment="Center" />
+                    <Button x:Name="StopButton"
+                            Grid.Row="3"
+                            Grid.Column="2"
+                            Height="72"
+                            Margin="8,0,0,0"
+                            Content="Stop"
+                            IsVisible="{Binding IsSending}" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="SettingsPanel"
+                    Grid.Row="0"
+                    Grid.RowSpan="2"
+                    Width="330"
+                    HorizontalAlignment="Right"
+                    Margin="12"
+                    Padding="18"
+                    CornerRadius="12"
+                    BoxShadow="0 8 24 #26000000"
+                    BorderThickness="1"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    Background="{DynamicResource SettingsPanelBackground}"
+                    IsVisible="False">
+                <Grid RowDefinitions="Auto,*,Auto">
+                    <TextBlock Grid.Row="0" Text="Settings" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,16" />
+
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Cloud API base URL" />
+                            <TextBox Text="{Binding CloudApiBase, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Cloud API key" />
+                            <TextBox PasswordChar="*" Text="{Binding ApiKey, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Search API key" />
+                            <TextBox PasswordChar="*" Text="{Binding SearchApiKey, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Permission profile" />
+                            <ComboBox x:Name="PermissionCombo" HorizontalAlignment="Stretch" Margin="0,0,0,8"
+                                      SelectedItem="{Binding PermissionProfile, Mode=TwoWay}">
+                                <x:String>Strict</x:String>
+                                <x:String>Workspace-Auto</x:String>
+                            </ComboBox>
+                            <CheckBox Content="Auto-Speak assistant replies" IsChecked="{Binding AutoSpeak, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Piper voice (Linux)" TextWrapping="Wrap" />
+                            <ComboBox x:Name="PiperVoiceCombo" HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding PiperVoices}"
+                                      SelectedItem="{Binding SelectedPiperVoice, Mode=TwoWay}"
+                                      ToolTip.Tip="{Binding PiperModelPath}" />
+                            <TextBlock Text="{Binding PiperVoiceStatus}" TextWrapping="Wrap" />
+                            <TextBox Text="{Binding PiperModelPath, Mode=TwoWay}" Watermark="/path/to/voice.onnx" />
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
+                                <Button x:Name="BrowsePiperVoiceButton" Content="Browse..." />
+                                <Button x:Name="RefreshPiperVoicesButton" Content="Refresh voices" />
+                            </StackPanel>
+                            <TextBlock Text="whisper-cli executable" />
+                            <TextBox Text="{Binding WhisperExecutable, Mode=TwoWay}" Watermark="whisper-cli" Margin="0,0,0,8" />
+                            <TextBlock Text="Whisper GGML model" />
+                            <TextBox Text="{Binding WhisperModelPath, Mode=TwoWay}" Watermark="/path/to/ggml-model.bin" Margin="0,0,0,8" />
+                        </StackPanel>
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+                        <Button x:Name="CloseSettingsButton" Content="Close" Margin="0,0,8,0" />
+                        <Button x:Name="SaveSettingsButton" Content="Save" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <Border Grid.Row="2" BorderThickness="0,1,0,0"
+                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto" Margin="16,8">
+                <TextBlock Grid.Column="0" Text="{Binding LastElapsed}" />
+                <TextBlock Grid.Column="1" Text="{Binding TokenRate}" Margin="16,0,0,0" />
+                <TextBlock Grid.Column="2" HorizontalAlignment="Center">
+                    <Run Text="{Binding CpuText}" />
+                    <Run Text=" · " />
+                    <Run Text="{Binding CpuTemperature}" />
+                    <Run Text="   " />
+                    <Run Text="{Binding GpuText}" />
+                    <Run Text=" · " />
+                    <Run Text="{Binding GpuTemperature}" />
+                </TextBlock>
+                <TextBlock Grid.Column="3" Text="{Binding StatusText}" />
+            </Grid>
+        </Border>
     </Grid>
 </Window>

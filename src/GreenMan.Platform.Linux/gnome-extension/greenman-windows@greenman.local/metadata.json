@@ -1,0 +1,6 @@
+{
+  "uuid": "greenman-windows@greenman.local",
+  "name": "GreenMan Window Bridge",
+  "description": "Exposes GNOME window operations to GreenMan over the user session bus.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}
