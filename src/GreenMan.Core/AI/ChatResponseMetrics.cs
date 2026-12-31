@@ -11,5 +11,6 @@ public record ChatResponseMetrics(
     int PromptTokens,
     int CompletionTokens,
     ProviderKind ProviderType,
-    string ModelName
+    string ModelName,
+    string Content = ""
 );

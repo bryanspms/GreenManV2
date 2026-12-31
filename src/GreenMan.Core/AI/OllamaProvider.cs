@@ -67,7 +67,7 @@ public sealed class OllamaProvider : ILlmProvider
         ArgumentNullException.ThrowIfNull(request);
 
         var stopwatch = Stopwatch.GetTimestamp();
-        using var response = await _http.PostAsJsonAsync("api/chat", new OllamaChatRequest(request.Model, request.Messages), JsonOptions, cancellationToken)
+        using var response = await _http.PostAsJsonAsync("api/chat", new OllamaChatRequest(request.Model, request.Messages, Stream: false), JsonOptions, cancellationToken)
             .ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
@@ -83,7 +83,8 @@ public sealed class OllamaProvider : ILlmProvider
             payload?.PromptEvalCount ?? 0,
             payload?.EvalCount ?? 0,
             Kind,
-            model
+            model,
+            content
         );
     }
 
@@ -121,7 +122,8 @@ public sealed class OllamaProvider : ILlmProvider
 
     private sealed record OllamaChatRequest(
         [property: JsonPropertyName("model")] string Model,
-        [property: JsonPropertyName("messages")] IReadOnlyList<ChatMessage> Messages);
+        [property: JsonPropertyName("messages")] IReadOnlyList<ChatMessage> Messages,
+        [property: JsonPropertyName("stream")] bool Stream);
 
     private sealed record OllamaChatResponse(
         [property: JsonPropertyName("model")] string? Model,

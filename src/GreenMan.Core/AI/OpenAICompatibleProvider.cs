@@ -81,7 +81,8 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
             payload?.Usage?.PromptTokens ?? 0,
             payload?.Usage?.CompletionTokens ?? 0,
             Kind,
-            payload?.Model ?? request.Model
+            payload?.Model ?? request.Model,
+            choice?.Message?.Content ?? string.Empty
         );
     }
 

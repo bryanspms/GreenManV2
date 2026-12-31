@@ -114,6 +114,7 @@ public sealed class OpenAICompatibleProviderTests : IAsyncLifetime
         Assert.Equal(ProviderKind.Cloud, response.ProviderType);
         Assert.Equal(18, response.PromptTokens);
         Assert.Equal(5, response.CompletionTokens);
+        Assert.Equal("hello", response.Content);
         Assert.Equal("Bearer sk-test", authHeader);
         Assert.Contains("\"gpt-4o\"", sentBody!, StringComparison.Ordinal);
         Assert.DoesNotContain("tools", sentBody!, StringComparison.Ordinal);

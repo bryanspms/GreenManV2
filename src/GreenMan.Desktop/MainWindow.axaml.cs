@@ -3,23 +3,22 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Markup.Xaml;
 using Avalonia.Styling;
+using Avalonia.Threading;
 
 namespace GreenMan.Desktop;
 
 public partial class MainWindow : Window
 {
-    private ModelDropdown? _modelDropdown;
-    private ModeToggle? _modeToggle;
-    private StatusIndicator? _statusIndicator;
-    private SettingsPanel? _settingsPanel;
-    private TelemetryStatusBar? _telemetryStatusBar;
+    private readonly MainViewModel _viewModel = new();
+    private bool _isDark;
 
     public MainWindow()
     {
         InitializeComponent();
-        SetupTheme();
-        SetupPromptInput();
-        SetupUIComponents();
+        DataContext = _viewModel;
+        _isDark = _viewModel.ThemeVariant.Equals("Dark", StringComparison.OrdinalIgnoreCase);
+        ApplyTheme();
+        WireUi();
     }
 
     private void InitializeComponent()
@@ -27,80 +26,101 @@ public partial class MainWindow : Window
         AvaloniaXamlLoader.Load(this);
     }
 
-    private static void SetupTheme()
+    private void ApplyTheme()
     {
         if (Application.Current is not null)
         {
-            Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            Application.Current.RequestedThemeVariant = _isDark ? ThemeVariant.Dark : ThemeVariant.Light;
         }
     }
 
-    private void SetupPromptInput()
+    private void WireUi()
     {
         var promptInput = this.FindControl<TextBox>("PromptInput");
-        if (promptInput is null)
+        var sendButton = this.FindControl<Button>("SendButton");
+        var chatModeButton = this.FindControl<Button>("ChatModeButton");
+        var assistantModeButton = this.FindControl<Button>("AssistantModeButton");
+        var settingsButton = this.FindControl<Button>("SettingsButton");
+        var closeSettingsButton = this.FindControl<Button>("CloseSettingsButton");
+        var saveSettingsButton = this.FindControl<Button>("SaveSettingsButton");
+        var themeButton = this.FindControl<Button>("ThemeButton");
+        var settingsPanel = this.FindControl<Border>("SettingsPanel");
+        var chatScrollViewer = this.FindControl<ScrollViewer>("ChatScrollViewer");
+
+        if (promptInput is not null)
         {
-            return;
+            promptInput.KeyDown += (_, e) =>
+            {
+                if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+                {
+                    return;
+                }
+
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    _ = SendAsync();
+                }
+            };
         }
 
-        promptInput.KeyDown += (sender, e) =>
+        if (sendButton is not null)
         {
-            if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Shift))
-            {
-                // Let TextBox insert a newline naturally
-                return;
-            }
+            sendButton.Click += (_, _) => _ = SendAsync();
+        }
 
-            if (e.Key == Key.Enter)
+        if (chatModeButton is not null)
+        {
+            chatModeButton.Click += (_, _) => _viewModel.SelectedMode = "Chat";
+        }
+
+        if (assistantModeButton is not null)
+        {
+            assistantModeButton.Click += (_, _) => _viewModel.SelectedMode = "Assistant";
+        }
+
+        if (settingsButton is not null && settingsPanel is not null)
+        {
+            settingsButton.Click += (_, _) => settingsPanel.IsVisible = !settingsPanel.IsVisible;
+        }
+
+        if (closeSettingsButton is not null && settingsPanel is not null)
+        {
+            closeSettingsButton.Click += (_, _) => settingsPanel.IsVisible = false;
+        }
+
+        if (saveSettingsButton is not null && settingsPanel is not null)
+        {
+            saveSettingsButton.Click += async (_, _) =>
             {
-                e.Handled = true;
-                SendPrompt(promptInput.Text ?? string.Empty);
-                promptInput.Text = string.Empty;
+                await _viewModel.SaveSettingsAsync();
+                settingsPanel.IsVisible = false;
+            };
+        }
+
+        if (themeButton is not null)
+        {
+            themeButton.Click += (_, _) =>
+            {
+                _isDark = !_isDark;
+                _viewModel.SetTheme(_isDark ? "Dark" : "Light");
+                ApplyTheme();
+            };
+        }
+
+        _viewModel.PropertyChanged += (_, _) =>
+        {
+            if (chatScrollViewer is not null)
+            {
+                Dispatcher.UIThread.Post(() =>
+                    chatScrollViewer.Offset = new Vector(0, chatScrollViewer.Extent.Height),
+                    DispatcherPriority.Background);
             }
         };
     }
 
-    private void SetupUIComponents()
+    private async Task SendAsync()
     {
-        _modelDropdown = this.FindControl<ModelDropdown>("ModelDropdown");
-        _modeToggle = this.FindControl<ModeToggle>("ModeToggle");
-        _statusIndicator = this.FindControl<StatusIndicator>("StatusIndicator");
-        _settingsPanel = this.FindControl<SettingsPanel>("SettingsPanel");
-        _telemetryStatusBar = this.FindControl<TelemetryStatusBar>("TelemetryStatusBar");
-
-        if (_modelDropdown is not null)
-        {
-            _modelDropdown.SelectedModel = "default";
-            _modelDropdown.SelectedType = "Local";
-            _modelDropdown.UpdateUI();
-        }
-
-        if (_modeToggle is not null)
-        {
-            _modeToggle.SelectedMode = "Chat";
-            _modeToggle.UpdateUI();
-        }
-
-        if (_statusIndicator is not null)
-        {
-            _statusIndicator.Status = "Local";
-            _statusIndicator.UpdateStatus("Local");
-        }
-
-        if (_settingsPanel is not null)
-        {
-            _settingsPanel.CloudApiBase = "https://api.greenman.ai";
-            _settingsPanel.ApiKey = "";
-            _settingsPanel.SearchApiKey = "";
-            _settingsPanel.PermissionProfile = "Strict";
-            _settingsPanel.UpdateSettings();
-        }
-
-        _telemetryStatusBar?.UpdateTelemetry();
-    }
-
-    private static void SendPrompt(string prompt)
-    {
-        System.Diagnostics.Debug.WriteLine("Sending prompt: " + prompt);
+        await _viewModel.SendPromptAsync();
     }
 }

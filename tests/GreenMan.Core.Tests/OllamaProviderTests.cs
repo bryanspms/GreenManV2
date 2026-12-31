@@ -114,9 +114,11 @@ public sealed class OllamaProviderTests : IAsyncLifetime
         Assert.True(response.ElapsedTime >= TimeSpan.Zero);
         Assert.Equal(12, response.PromptTokens);
         Assert.Equal(7, response.CompletionTokens);
+        Assert.Equal("pong", response.Content);
         Assert.Equal(ProviderKind.Local, response.ProviderType);
         Assert.Contains("qwen3-vl:4b-instruct", sentBody, StringComparison.Ordinal);
         Assert.Contains("\"role\":\"user\"", sentBody!.Replace(" ", string.Empty), StringComparison.Ordinal);
+        Assert.Contains("\"stream\":false", sentBody.Replace(" ", string.Empty), StringComparison.Ordinal);
     }
 
     [Fact]

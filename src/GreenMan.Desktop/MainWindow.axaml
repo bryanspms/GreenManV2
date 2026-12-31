@@ -1,45 +1,148 @@
-<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:controls="clr-namespace:Avalonia.Controls;assembly=Avalonia.Controls"
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:GreenMan.Desktop;assembly=GreenMan.Desktop"
         x:Class="GreenMan.Desktop.MainWindow"
         Title="GreenMan"
-        Width="800"
-        Height="600">
-    <Grid>
-        <!-- Header with model dropdown, mode toggle, and status indicator -->
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+        Width="960"
+        Height="720"
+        MinWidth="720"
+        MinHeight="480">
+    <Grid RowDefinitions="64,* ,42">
+        <Border Grid.Row="0" BorderThickness="0,0,0,1"
+                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto" Margin="16,12">
+                <ComboBox x:Name="ModelDropdown"
+                          Grid.Column="0"
+                          Width="270"
+                          ItemsSource="{Binding Models}"
+                          SelectedItem="{Binding SelectedModel, Mode=TwoWay}"
+                          ToolTip.Tip="Local and cloud models" />
 
-        <!-- Header Row -->
-        <Grid Grid.Row="0">
-            <!-- Model Dropdown -->
-            <local:ModelDropdown />
-            <!-- Mode Toggle -->
-            <local:ModeToggle Grid.Column="1" />
-            <!-- Status Indicator -->
-            <local:StatusIndicator Grid.Column="2" />
-            <!-- Settings Panel -->
-            <local:SettingsPanel Grid.Column="3" />
-        </Grid>
+                <Border Grid.Column="1" Margin="12,0,0,0" CornerRadius="8"
+                        BorderThickness="1"
+                        BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                    <StackPanel Orientation="Horizontal">
+                        <Button x:Name="ChatModeButton" Height="36" Padding="12,6" Content="Chat" />
+                        <Button x:Name="AssistantModeButton" Height="36" Padding="12,6" Content="Assistant" />
+                    </StackPanel>
+                </Border>
 
-        <!-- Main Content Row -->
-        <Grid Grid.Row="1">
-            <!-- Markdown chat view -->
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
-                <StackPanel>
-                    <!-- Chat messages -->
-                    <TextBlock Text="This is a sample message" />
-                    <!-- Add more messages as needed -->
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <Ellipse Width="10" Height="10" Fill="{Binding StatusColor}" Margin="0,0,8,0" />
+                    <TextBlock Text="{Binding StatusText}" VerticalAlignment="Center" />
                 </StackPanel>
+
+                <Button x:Name="ThemeButton" Grid.Column="4" Height="36" Content="Theme" Margin="0,0,8,0" />
+                <Button x:Name="SettingsButton" Grid.Column="5" Height="36" Content="Settings" />
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="1" RowDefinitions="*,Auto">
+            <ScrollViewer x:Name="ChatScrollViewer" Grid.Row="0" Padding="24,18">
+                <ItemsControl ItemsSource="{Binding Messages}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border MaxWidth="720"
+                                    Margin="0,0,0,12"
+                                    Padding="14,10"
+                                    CornerRadius="12"
+                                    HorizontalAlignment="Stretch"
+                                    Background="{DynamicResource ControlFillColorSecondaryBrush}">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Role}"
+                                               FontSize="11"
+                                               Opacity="0.65"
+                                               Margin="0,0,0,4" />
+                                    <SelectableTextBlock Text="{Binding Content}"
+                                                         TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
             </ScrollViewer>
+
+            <Border Grid.Row="1" BorderThickness="0,1,0,0"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+                <Grid ColumnDefinitions="*,Auto" Margin="24,12">
+                    <TextBox x:Name="PromptInput"
+                             Grid.Column="0"
+                             Height="72"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             Watermark="Ask Green Man..."
+                             Text="{Binding Prompt, Mode=TwoWay}" />
+                    <Button x:Name="SendButton"
+                            Grid.Column="1"
+                            Height="72"
+                            MinWidth="90"
+                            Margin="12,0,0,0"
+                            Content="Send"
+                            HorizontalContentAlignment="Center"
+                            VerticalContentAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <Border x:Name="SettingsPanel"
+                    Grid.Row="0"
+                    Grid.RowSpan="2"
+                    Width="330"
+                    HorizontalAlignment="Right"
+                    Margin="12"
+                    Padding="18"
+                    CornerRadius="12"
+                    BoxShadow="0 8 24 #26000000"
+                    BorderThickness="1"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                    IsVisible="False">
+                <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*,Auto">
+                    <TextBlock Grid.Row="0" Text="Settings" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,16" />
+
+                    <TextBlock Grid.Row="1" Text="Cloud API base URL" Margin="0,0,0,6" />
+                    <TextBox Grid.Row="2" Text="{Binding CloudApiBase, Mode=TwoWay}" Margin="0,0,0,14" />
+
+                    <TextBlock Grid.Row="3" Text="Cloud API key" Margin="0,0,0,6" />
+                    <TextBox Grid.Row="3" Margin="0,22,0,14"
+                             PasswordChar="*" Text="{Binding ApiKey, Mode=TwoWay}" />
+
+                    <TextBlock Grid.Row="4" Text="Search API key" Margin="0,0,0,6" />
+                    <TextBox Grid.Row="4" Margin="0,22,0,14"
+                             PasswordChar="*" Text="{Binding SearchApiKey, Mode=TwoWay}" />
+
+                    <TextBlock Grid.Row="5" Text="Permission profile" Margin="0,0,0,6" />
+                    <ComboBox x:Name="PermissionCombo"
+                              Grid.Row="5"
+                              Margin="0,22,0,14"
+                              HorizontalAlignment="Stretch"
+                              SelectedItem="{Binding PermissionProfile, Mode=TwoWay}">
+                        <x:String>Strict</x:String>
+                        <x:String>Workspace-Auto</x:String>
+                    </ComboBox>
+
+                    <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button x:Name="CloseSettingsButton" Content="Close" Margin="0,0,8,0" />
+                        <Button x:Name="SaveSettingsButton" Content="Save" />
+                    </StackPanel>
+                </Grid>
+            </Border>
         </Grid>
 
-        <!-- Status Bar Row -->
-        <Grid Grid.Row="2">
-            <local:TelemetryStatusBar />
-        </Grid>
+        <Border Grid.Row="2" BorderThickness="0,1,0,0"
+                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
+            <Grid ColumnDefinitions="Auto,*,Auto" Margin="16,8">
+                <TextBlock Grid.Column="0" Text="{Binding LastElapsed}" />
+                <TextBlock Grid.Column="1" HorizontalAlignment="Center">
+                    <Run Text="{Binding CpuText}" />
+                    <Run Text=" · " />
+                    <Run Text="{Binding CpuTemperature}" />
+                    <Run Text="   " />
+                    <Run Text="{Binding GpuText}" />
+                    <Run Text=" · " />
+                    <Run Text="{Binding GpuTemperature}" />
+                </TextBlock>
+                <TextBlock Grid.Column="2" Text="{Binding StatusText}" />
+            </Grid>
+        </Border>
     </Grid>
 </Window>
