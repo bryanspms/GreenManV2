@@ -1,0 +1,25 @@
+# Plasma avatar renderer
+
+`GreenMan.Desktop.Controls.HologramAvatarControl` is an Avalonia `OpenGlControlBase`.
+It uses the existing Avalonia OpenGL bindings; no additional packages or assets are required.
+Set/bind `State` (`AvatarState`) and `LipSync` (`AvatarLipSyncFrame`). Inputs are
+clamped and smoothed. A zero/default lip-sync frame keeps the mouth closed even in
+Speaking state; this renderer does not invent or capture audio. Set `LowQuality` to
+reduce shader work. Rendering uses an opaque dark background.
+
+Bind `RenderError` to a visible error overlay **above** the control. Avalonia 11's
+composition surface can cover the control's own fallback text after a context has
+been created. A failed initialization is reported after an eight-second visible-time
+watchdog because the base control does not expose context-creation failure. Remove
+and re-add the control to retry. Context loss causes recreation on the next frame.
+Animation is targeted at 30 FPS and rendering pauses while hidden or minimized;
+visibility is polled at 2 Hz to notice restoration.
+
+The repository has no licensed morphable GLB. Instead, the renderer uses original
+procedural, ray-marched 3D signed-distance geometry with a skull, cheeks, brows,
+eye sockets, eyes, nose, jaw and mouth cavity. Jaw and mouth-funnel deformation
+are approximate, not ARKit blendshapes or a replacement for a quality authored
+head. The plasma, soft emission and rising wisps are shader-generated; there is no
+post-process bloom. Actual appearance and performance depend on the OpenGL driver
+and must be validated on each target platform. OpenGL context creation, desktop GLSL
+1.20/1.50 or GLES GLSL 1.00, and composition GPU interop are required.

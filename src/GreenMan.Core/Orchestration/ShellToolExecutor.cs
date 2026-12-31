@@ -10,7 +10,7 @@ public sealed class ShellToolExecutor(IShellExecutor shell, string? workspace) :
 {
     public IReadOnlyList<ToolSpec> Tools { get; } =
     [
-        new ToolSpec("run_shell_command", "Run a shell command after user approval.",
+        new ToolSpec("run_shell_command", "Run a shell command after user approval. Each call starts a fresh shell; environment and directory changes do not persist between calls.",
             """
             {"type":"object","properties":{"command":{"type":"string"},"working_dir":{"type":"string"},"timeout_sec":{"type":"integer","minimum":1,"maximum":120}},"required":["command"],"additionalProperties":false}
             """)

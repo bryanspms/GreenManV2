@@ -2,6 +2,8 @@
 
 This guide outlines how to add selectable GPU support to `GreenManV2`, covering both **hardware telemetry** (status bar monitoring) and **AI inference** (backend compute routing).
 
+**Implementation note:** GPU monitoring selection is available in Settings. Linux uses PCI addresses as device IDs when available, falling back to DRM card numbers for non-PCI devices; Windows currently lists NVIDIA GPUs using `nvidia-smi` UUIDs. An unavailable saved GPU is not silently replaced. The examples below illustrate the original approach and may differ from the implementation. Selection controls telemetry only, not inference. See the [README](README.md#gpu-monitoring) for usage and limitations.
+
 ---
 
 ## 1. Telemetry / Status Bar Selection

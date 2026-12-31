@@ -23,7 +23,7 @@ public static class AudioProcess
     }
 
     public static async Task RunAsync(string executable, IEnumerable<string> arguments, string? standardInput,
-        TimeSpan timeout, CancellationToken cancellationToken)
+        TimeSpan timeout, CancellationToken cancellationToken, Action? onStarted = null)
     {
         var startInfo = new ProcessStartInfo(executable)
         {
@@ -42,6 +42,7 @@ public static class AudioProcess
         var stderr = ReadBoundedAsync(process.StandardError);
         try
         {
+            onStarted?.Invoke();
             if (standardInput is not null)
             {
                 await process.StandardInput.WriteAsync(standardInput.AsMemory(), linked.Token).ConfigureAwait(false);

@@ -8,6 +8,7 @@ using GreenMan.Core.AI;
 using GreenMan.Core.Audio;
 using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
+using GreenMan.Core.Models;
 using GreenMan.Core.Orchestration;
 using GreenMan.Platform.Linux;
 using GreenMan.Platform.Windows;
@@ -67,11 +68,17 @@ public sealed class UiSettings
     public string PiperModelPath { get; set; } = "";
     public string WhisperModelPath { get; set; } = "";
     public string WhisperExecutable { get; set; } = "whisper-cli";
+    public string? SelectedGpuId { get; set; }
 }
 
 public sealed record PiperVoice(string Label, string Path)
 {
     public override string ToString() => Label;
+}
+
+public sealed record GpuChoice(string? Id, string Name, bool IsUnavailable = false)
+{
+    public override string ToString() => Name;
 }
 
 public sealed class UiSettingsStore
@@ -154,6 +161,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _cpuTemperature = "--";
     private string _gpuText = "GPU: --";
     private string _gpuTemperature = "--";
+    private string _gpuTooltip = "GPU telemetry unavailable.";
+    private string _gpuSelectionStatus = "";
+    private GpuChoice? _selectedGpu;
+    private bool _refreshingGpuChoices;
+    private int _gpuSelectionVersion;
+    private int _gpuListVersion;
+    private bool _telemetryRefreshing;
+    private bool _telemetryRefreshPending;
     private OpenAICompatibleProvider? _cloudProvider;
     private bool _autoSpeak;
     private string _piperModelPath = "";
@@ -168,10 +183,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private CancellationTokenSource? _transcriptionCancel;
     private CancellationTokenSource? _speechCancellation;
     private ChatEntry? _speakingEntry;
+    private AvatarLipSyncFrame _lipSyncFrame;
+    private string _avatarLipSyncStatus = "";
 
     public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
         IScreenCapture? screenCapture = null, ITextToSpeechService? speech = null, IAudioRecorder? audioRecorder = null,
-        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null)
+        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null, ISystemTelemetry? telemetry = null)
     {
         _router = router ?? new ProviderRouter();
         _settingsStore = settingsStore ?? new UiSettingsStore();
@@ -189,11 +206,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 ? new WindowsSecretStore()
                 : throw new PlatformNotSupportedException("GreenMan supports Linux and Windows."));
 
-        _telemetry = OperatingSystem.IsLinux()
+        _telemetry = telemetry ?? (OperatingSystem.IsLinux()
             ? new LinuxSystemTelemetry()
             : OperatingSystem.IsWindows()
                 ? new WindowsSystemTelemetry()
-                : throw new PlatformNotSupportedException("System telemetry supports Linux and Windows.");
+                : throw new PlatformNotSupportedException("System telemetry supports Linux and Windows."));
+        _telemetry.SelectedGpuId = _settings.SelectedGpuId;
         _screenCapture = screenCapture ?? (OperatingSystem.IsLinux()
             ? new PortalScreenCapture()
             : new WindowsScreenCapture());
@@ -218,6 +236,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (startBackground)
         {
             _ = InitializeAsync();
+            _ = RefreshGpuChoicesAsync();
             _ = RefreshTelemetryAsync();
             _telemetryTimer.Start();
         }
@@ -229,6 +248,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ObservableCollection<ChatEntry> Messages { get; }
     public ObservableCollection<DocumentReadResult> Attachments { get; } = [];
     public ObservableCollection<PiperVoice> PiperVoices { get; } = [];
+    public ObservableCollection<GpuChoice> GpuChoices { get; } = [];
     public string WorkspaceLabel => string.IsNullOrEmpty(_settings.WorkspacePath)
         ? "Choose workspace" : _settings.WorkspacePath;
 
@@ -356,6 +376,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 OnPropertyChanged(nameof(CanSend));
                 OnPropertyChanged(nameof(CanUseMicrophone));
+                OnPropertyChanged(nameof(AvatarActivity));
             }
         }
     }
@@ -452,13 +473,27 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public bool IsRecording
     {
         get => _isRecording;
-        private set { if (SetField(ref _isRecording, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); } }
+        private set { if (SetField(ref _isRecording, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); OnPropertyChanged(nameof(AvatarActivity)); } }
     }
     public bool IsTranscribing
     {
         get => _isTranscribing;
-        private set { if (SetField(ref _isTranscribing, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); } }
+        private set { if (SetField(ref _isTranscribing, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); OnPropertyChanged(nameof(AvatarActivity)); } }
     }
+    public AvatarState AvatarActivity => IsRecording ? AvatarState.Listening :
+        _speakingEntry is not null ? AvatarState.Speaking :
+        IsSending || IsTranscribing ? AvatarState.Thinking : AvatarState.Idle;
+    public AvatarLipSyncFrame LipSyncFrame { get => _lipSyncFrame; private set => SetField(ref _lipSyncFrame, value); }
+    public string AvatarLipSyncStatus
+    {
+        get => _avatarLipSyncStatus;
+        private set
+        {
+            if (SetField(ref _avatarLipSyncStatus, value))
+                OnPropertyChanged(nameof(HasAvatarLipSyncStatus));
+        }
+    }
+    public bool HasAvatarLipSyncStatus => !string.IsNullOrEmpty(AvatarLipSyncStatus);
     public string MicrophoneLabel => IsRecording ? "Stop mic" : IsTranscribing ? "Cancel transcription" : "Mic";
     public bool CanUseMicrophone => !IsSending;
 
@@ -498,6 +533,59 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         get => _gpuTemperature;
         private set => SetField(ref _gpuTemperature, value);
+    }
+
+    public string GpuTooltip { get => _gpuTooltip; private set => SetField(ref _gpuTooltip, value); }
+    public string GpuSelectionStatus { get => _gpuSelectionStatus; private set => SetField(ref _gpuSelectionStatus, value); }
+    public GpuChoice? SelectedGpu
+    {
+        get => _selectedGpu;
+        set
+        {
+            if (_refreshingGpuChoices || value is null || !SetField(ref _selectedGpu, value)) return;
+            _telemetry.SelectedGpuId = value.Id;
+            _gpuSelectionVersion++;
+            GpuSelectionStatus = value.IsUnavailable
+                ? "The selected GPU is unavailable; no other GPU will be substituted."
+                : GpuChoices.Any(choice => choice.Id is not null && !choice.IsUnavailable) ? "" : "No supported GPUs detected.";
+            GpuText = "GPU: --";
+            GpuTemperature = "--";
+            GpuTooltip = "Updating GPU telemetry...";
+            _ = RefreshTelemetryAsync();
+        }
+    }
+
+    public async Task RefreshGpuChoicesAsync()
+    {
+        var version = ++_gpuListVersion;
+        try
+        {
+            var devices = await _telemetry.ListGpusAsync();
+            if (version != _gpuListVersion) return;
+            var selectedId = _telemetry.SelectedGpuId;
+            _refreshingGpuChoices = true;
+            try
+            {
+                GpuChoices.Clear();
+                GpuChoices.Add(new GpuChoice(null, "Automatic"));
+                foreach (var device in devices)
+                    GpuChoices.Add(new GpuChoice(device.Id, device.Name));
+                if (selectedId is not null && !GpuChoices.Any(choice => choice.Id == selectedId))
+                    GpuChoices.Add(new GpuChoice(selectedId, $"Unavailable: {selectedId}", IsUnavailable: true));
+                _selectedGpu = GpuChoices.First(choice => choice.Id == selectedId);
+            }
+            finally { _refreshingGpuChoices = false; }
+            OnPropertyChanged(nameof(SelectedGpu));
+            GpuSelectionStatus = selectedId is not null && devices.All(device => device.Id != selectedId)
+                ? "The selected GPU is unavailable; no other GPU will be substituted."
+                : devices.Count == 0 ? "No supported GPUs detected." : "";
+            _gpuSelectionVersion++;
+            await RefreshTelemetryAsync();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
+        {
+            if (version == _gpuListVersion) GpuSelectionStatus = $"Could not list GPUs: {ex.Message}";
+        }
     }
 
     public async Task InitializeAsync()
@@ -610,11 +698,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
             if (IsAssistantMode)
             {
-                history.Insert(0, new ChatMessage("system",
-                    _settings.WorkspacePath is null
-                        ? "No workspace is selected. File tools require absolute paths and approval outside a workspace."
-                        : "A workspace is selected. Relative file paths are resolved within it; use '.' to list its root. " +
-                          "Use tool results to determine whether actions succeeded, and request approval where required."));
+                var assistantInstructions = _settings.WorkspacePath is null
+                    ? "No workspace is selected. File tools require absolute paths and approval outside a workspace. "
+                    : "A workspace is selected. Relative file paths are resolved within it; use '.' to list its root. ";
+                assistantInstructions += "Use tool results to determine whether actions succeeded, and request approval where required. " +
+                    "Each shell tool call runs in a fresh process, so activation and directory changes do not persist between calls.";
+                if (OperatingSystem.IsLinux())
+                    assistantInstructions += " For Python project dependencies, prefer a project-local virtual environment; " +
+                        "use its Python executable with -m pip rather than sudo pip or sudo python -m pip. " +
+                        "Do not bypass externally managed Python restrictions. If venv support is missing, " +
+                        "explain how to install the appropriate OS package and obtain approval before system changes.";
+                history.Insert(0, new ChatMessage("system", assistantInstructions));
                 using var web = new WebSearchService(SearchApiKey);
                 var orchestrator = new AssistantOrchestrator(_router,
                     new CompositeToolExecutor(
@@ -774,12 +868,34 @@ public sealed class MainViewModel : INotifyPropertyChanged
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_audioLifetime.Token);
         _speechCancellation = cancellation;
         _speakingEntry = entry;
+        LipSyncFrame = default;
+        AvatarLipSyncStatus = "Lip sync unavailable for this voice.";
+        OnPropertyChanged(nameof(AvatarActivity));
         entry.IsSpeaking = true;
         var acquired = false;
+        ISpeechAnimationSource? animation = null;
+        Action<AvatarLipSyncFrame>? frameHandler = null;
+        Action<bool>? availabilityHandler = null;
         try
         {
             await _speechGate.WaitAsync(cancellation.Token);
             acquired = true;
+            if (_speech is ISpeechAnimationSource source)
+            {
+                animation = source;
+                frameHandler = frame => Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_speechCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                        LipSyncFrame = frame;
+                });
+                availabilityHandler = available => Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_speechCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                        AvatarLipSyncStatus = available ? "Lip sync active (approximate)." : "Lip sync unavailable for this voice.";
+                });
+                animation.LipSyncFrame += frameHandler;
+                animation.LipSyncAvailable += availabilityHandler;
+            }
             await _speech.SpeakAsync(text, cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -791,12 +907,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         finally
         {
+            if (animation is not null)
+            {
+                animation.LipSyncFrame -= frameHandler;
+                animation.LipSyncAvailable -= availabilityHandler;
+            }
             if (acquired) _speechGate.Release();
             entry.IsSpeaking = false;
             if (ReferenceEquals(_speechCancellation, cancellation))
             {
                 _speechCancellation = null;
                 _speakingEntry = null;
+                LipSyncFrame = default;
+                AvatarLipSyncStatus = "";
+                OnPropertyChanged(nameof(AvatarActivity));
             }
         }
     }
@@ -904,6 +1028,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _settings.PiperModelPath = PiperModelPath.Trim();
         _settings.WhisperModelPath = WhisperModelPath.Trim();
         _settings.WhisperExecutable = WhisperExecutable.Trim();
+        _settings.SelectedGpuId = _telemetry.SelectedGpuId;
         _settingsStore.Save(_settings);
 
         await _secretStore.SetSecretAsync("cloud-api-key", ApiKey);
@@ -920,9 +1045,30 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private async Task RefreshTelemetryAsync()
     {
+        if (_telemetryRefreshing)
+        {
+            _telemetryRefreshPending = true;
+            return;
+        }
+        _telemetryRefreshing = true;
+        try
+        {
+            do
+            {
+                _telemetryRefreshPending = false;
+                await RefreshTelemetryOnceAsync();
+            } while (_telemetryRefreshPending);
+        }
+        finally { _telemetryRefreshing = false; }
+    }
+
+    private async Task RefreshTelemetryOnceAsync()
+    {
+        var version = _gpuSelectionVersion;
         try
         {
             var snapshot = await _telemetry.GetSnapshotAsync();
+            if (version != _gpuSelectionVersion) return;
             CpuText = $"CPU: {snapshot.CpuUsagePercent:F0}%";
             CpuTemperature = snapshot.CpuTemperatureC.HasValue
                 ? $"{snapshot.CpuTemperatureC:F0}°C"
@@ -933,11 +1079,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
             GpuTemperature = snapshot.GpuTemperatureC.HasValue
                 ? $"{snapshot.GpuTemperatureC:F0}°C"
                 : "--";
+            GpuTooltip = snapshot.ActiveGpuName is null ? "Selected GPU is unavailable." :
+                snapshot.GpuUsagePercent is null && snapshot.GpuTemperatureC is null
+                    ? $"Monitoring: {snapshot.ActiveGpuName} (metrics unavailable)"
+                    : $"Monitoring: {snapshot.ActiveGpuName}";
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
         {
+            if (version != _gpuSelectionVersion) return;
             CpuText = "CPU: --";
+            CpuTemperature = "--";
             GpuText = "GPU: --";
+            GpuTemperature = "--";
+            GpuTooltip = $"Telemetry unavailable: {ex.Message}";
         }
     }
 
