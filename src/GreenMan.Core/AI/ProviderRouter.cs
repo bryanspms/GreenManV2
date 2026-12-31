@@ -82,12 +82,22 @@ public sealed class ProviderRouter
     public Task<ChatResponseMetrics> CompleteAsync(LlmRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (!TryResolveProvider(request.Model, out var provider))
+        if (!TrySplit(request.Model, out var kind, out var bareModelId))
         {
             throw new InvalidOperationException(
                 $"No provider registered for model id '{request.Model}'. " +
                 $"Model ids must be prefixed with '{LocalPrefix}' or '{CloudPrefix}'.");
         }
-        return provider.CompleteAsync(request, cancellationToken);
+        if (!_providers.TryGetValue(kind, out var provider))
+        {
+            throw new InvalidOperationException($"No provider registered for model kind '{kind}'.");
+        }
+
+        var bareRequest = request with
+        {
+            Model = bareModelId,
+            Kind = kind,
+        };
+        return provider.CompleteAsync(bareRequest, cancellationToken);
     }
 }

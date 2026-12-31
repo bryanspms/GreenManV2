@@ -80,8 +80,8 @@ public sealed class OllamaProvider : ILlmProvider
         return new ChatResponseMetrics(
             elapsed,
             TimeSpan.Zero, // TimeToFirstToken is not implemented for Ollama
-            0, // PromptTokens is not implemented for Ollama
-            0, // CompletionTokens is not implemented for Ollama
+            payload?.PromptEvalCount ?? 0,
+            payload?.EvalCount ?? 0,
             Kind,
             model
         );
@@ -125,7 +125,9 @@ public sealed class OllamaProvider : ILlmProvider
 
     private sealed record OllamaChatResponse(
         [property: JsonPropertyName("model")] string? Model,
-        [property: JsonPropertyName("message")] OllamaChatMessage? Message);
+        [property: JsonPropertyName("message")] OllamaChatMessage? Message,
+        [property: JsonPropertyName("prompt_eval_count")] int? PromptEvalCount,
+        [property: JsonPropertyName("eval_count")] int? EvalCount);
 
     private sealed record OllamaChatMessage(
         [property: JsonPropertyName("role")] string? Role,

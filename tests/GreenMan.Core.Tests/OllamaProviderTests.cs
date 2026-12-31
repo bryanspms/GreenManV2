@@ -99,7 +99,7 @@ public sealed class OllamaProviderTests : IAsyncLifetime
             Assert.Equal("POST", req.HttpMethod);
             using var reader = new StreamReader(req.GetBodyStream());
             sentBody = reader.ReadToEnd();
-            return (200, """{"model":"qwen3-vl:4b-instruct","message":{"role":"assistant","content":"pong"}}""");
+            return (200, """{"model":"qwen3-vl:4b-instruct","message":{"role":"assistant","content":"pong"},"prompt_eval_count":12,"eval_count":7}""");
         };
 
         var provider = new OllamaProvider(BaseAddress);
@@ -112,6 +112,8 @@ public sealed class OllamaProviderTests : IAsyncLifetime
         Assert.Equal("qwen3-vl:4b-instruct", response.ModelName);
         Assert.Equal(ProviderKind.Local, response.ProviderType);
         Assert.True(response.ElapsedTime >= TimeSpan.Zero);
+        Assert.Equal(12, response.PromptTokens);
+        Assert.Equal(7, response.CompletionTokens);
         Assert.Equal(ProviderKind.Local, response.ProviderType);
         Assert.Contains("qwen3-vl:4b-instruct", sentBody, StringComparison.Ordinal);
         Assert.Contains("\"role\":\"user\"", sentBody!.Replace(" ", string.Empty), StringComparison.Ordinal);

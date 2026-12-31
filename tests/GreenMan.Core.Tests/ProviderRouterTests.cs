@@ -70,9 +70,11 @@ public class ProviderRouterTests
         var cloudResp = await router.CompleteAsync(new LlmRequest(
             "cloud:gpt-4o", [new ChatMessage("user", "hi")], ProviderKind.Cloud));
 
-        Assert.Equal("local:qwen3-vl:4b-instruct", localResp.ModelName);
+        Assert.Equal("qwen3-vl:4b-instruct", localResp.ModelName);
+        Assert.Equal("qwen3-vl:4b-instruct", local.Requests[0].Model);
         Assert.Equal(ProviderKind.Local, localResp.ProviderType);
-        Assert.Equal("cloud:gpt-4o", cloudResp.ModelName);
+        Assert.Equal("gpt-4o", cloudResp.ModelName);
+        Assert.Equal("gpt-4o", cloud.Requests[0].Model);
         Assert.Equal(ProviderKind.Cloud, cloudResp.ProviderType);
     }
 

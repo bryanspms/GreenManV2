@@ -28,8 +28,11 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
     public ProviderKind Kind => _kind;
 
     /// <summary>Creates a provider for a cloud OpenAI-compatible API (no auth by default).</summary>
-    public OpenAICompatibleProvider(Uri baseAddress, string? apiKey = null)
-        : this(baseAddress, apiKey, sharedHttpClient: false, ProviderKind.Cloud)
+    public OpenAICompatibleProvider(
+        Uri baseAddress,
+        string? apiKey = null,
+        ProviderKind kind = ProviderKind.Cloud)
+        : this(baseAddress, apiKey, sharedHttpClient: false, kind)
     {
     }
 
@@ -75,8 +78,8 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
         return new ChatResponseMetrics(
             elapsed,
             TimeSpan.Zero, // TimeToFirstToken is not implemented for OpenAI-compatible providers
-            0, // PromptTokens is not implemented for OpenAI-compatible providers
-            0, // CompletionTokens is not implemented for OpenAI-compatible providers
+            payload?.Usage?.PromptTokens ?? 0,
+            payload?.Usage?.CompletionTokens ?? 0,
             Kind,
             payload?.Model ?? request.Model
         );
@@ -199,7 +202,12 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
 
     private sealed record ChatCompletionResponse(
         [property: JsonPropertyName("model")] string? Model,
-        [property: JsonPropertyName("choices")] IReadOnlyList<ChatCompletionChoice>? Choices);
+        [property: JsonPropertyName("choices")] IReadOnlyList<ChatCompletionChoice>? Choices,
+        [property: JsonPropertyName("usage")] ChatUsage? Usage);
+
+    private sealed record ChatUsage(
+        [property: JsonPropertyName("prompt_tokens")] int? PromptTokens,
+        [property: JsonPropertyName("completion_tokens")] int? CompletionTokens);
 
     private sealed record ChatCompletionChoice(
         [property: JsonPropertyName("message")] AssistantMessage? Message);

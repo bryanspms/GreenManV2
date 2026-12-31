@@ -101,7 +101,7 @@ public sealed class OpenAICompatibleProviderTests : IAsyncLifetime
             authHeader = req.Headers["Authorization"];
             using var reader = new StreamReader(req.InputStream);
             sentBody = reader.ReadToEnd();
-            return (200, """{"model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"hello"}}]}""");
+            return (200, """{"model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":18,"completion_tokens":5}}""");
         };
 
         var provider = new OpenAICompatibleProvider(BaseAddress, apiKey: "sk-test");
@@ -112,6 +112,8 @@ public sealed class OpenAICompatibleProviderTests : IAsyncLifetime
         //Assert.Equal("hello", response.Content);
         Assert.Equal("gpt-4o", response.ModelName);
         Assert.Equal(ProviderKind.Cloud, response.ProviderType);
+        Assert.Equal(18, response.PromptTokens);
+        Assert.Equal(5, response.CompletionTokens);
         Assert.Equal("Bearer sk-test", authHeader);
         Assert.Contains("\"gpt-4o\"", sentBody!, StringComparison.Ordinal);
         Assert.DoesNotContain("tools", sentBody!, StringComparison.Ordinal);

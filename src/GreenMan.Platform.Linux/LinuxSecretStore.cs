@@ -34,7 +34,7 @@ public sealed class LinuxSecretStore : ISecretStore
             }
 
             var (exitCode, stdout, stderr) = await RunSecretToolAsync(
-                $"lookup service {ServiceAttribute} key {Escape(key)}",
+                ["lookup", "service", ServiceAttribute, "key", key],
                 stdin: null,
                 cancellationToken).ConfigureAwait(false);
 
@@ -68,7 +68,7 @@ public sealed class LinuxSecretStore : ISecretStore
             }
 
             var (exitCode, _, stderr) = await RunSecretToolAsync(
-                $"store --label=\"GreenMan: {Escape(key)}\" service {ServiceAttribute} key {Escape(key)}",
+                ["store", $"--label=GreenMan: {key}", "service", ServiceAttribute, "key", key],
                 stdin: value,
                 cancellationToken).ConfigureAwait(false);
 
@@ -97,7 +97,7 @@ public sealed class LinuxSecretStore : ISecretStore
             }
 
             var (exitCode, _, stderr) = await RunSecretToolAsync(
-                $"clear service {ServiceAttribute} key {Escape(key)}",
+                ["clear", "service", ServiceAttribute, "key", key],
                 stdin: null,
                 cancellationToken).ConfigureAwait(false);
 
@@ -141,7 +141,7 @@ public sealed class LinuxSecretStore : ISecretStore
     }
 
     private static async Task<(int ExitCode, string StdOut, string StdErr)> RunSecretToolAsync(
-        string arguments,
+        IReadOnlyList<string> arguments,
         string? stdin,
         CancellationToken cancellationToken)
     {
@@ -150,7 +150,6 @@ public sealed class LinuxSecretStore : ISecretStore
             StartInfo = new ProcessStartInfo
             {
                 FileName = "secret-tool",
-                Arguments = arguments,
                 RedirectStandardInput = stdin is not null,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -158,6 +157,10 @@ public sealed class LinuxSecretStore : ISecretStore
                 CreateNoWindow = true
             }
         };
+        foreach (var argument in arguments)
+        {
+            proc.StartInfo.ArgumentList.Add(argument);
+        }
 
         proc.Start();
 
@@ -176,5 +179,4 @@ public sealed class LinuxSecretStore : ISecretStore
         return (proc.ExitCode, await stdoutTask.ConfigureAwait(false), await stderrTask.ConfigureAwait(false));
     }
 
-    private static string Escape(string value) => value.Replace("\"", "\\\"");
 }
