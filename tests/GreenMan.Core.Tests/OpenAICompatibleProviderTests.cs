@@ -74,6 +74,97 @@ public sealed class OpenAICompatibleProviderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CompleteWithToolsStreaming_ReassemblesFragmentedCalls()
+    {
+        string? sent = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            sent = reader.ReadToEnd();
+            return (200, """
+                data: {"choices":[{"delta":{"reasoning_content":"Checking."}}]}
+
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_","arguments":"{\"pa"}}]}}]}
+
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"th\":\"a.txt\"}"}}]}}]}
+
+                data: {"choices":[],"usage":{"completion_tokens":8}}
+
+                data: [DONE]
+
+
+                """);
+        };
+        var updates = new List<ChatStreamUpdate>();
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        var result = await provider.CompleteWithToolsStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "read")]),
+            [new ToolSpec("read_file", "Read", """{"type":"object"}""")],
+            update => { updates.Add(update); return Task.CompletedTask; });
+
+        var call = Assert.Single(result.ToolCalls);
+        Assert.Equal("call_1", call.Id);
+        Assert.Equal("read_file", call.Name);
+        Assert.Equal("""{"path":"a.txt"}""", call.ArgumentsJson);
+        Assert.Equal("Checking.", result.Thinking);
+        Assert.True(result.TokensPerSecond > 0);
+        Assert.True(result.IsTokenRateEstimated);
+        Assert.Equal(ChatStreamKind.Thinking, Assert.Single(updates).Kind);
+        using var json = JsonDocument.Parse(sent!);
+        Assert.True(json.RootElement.GetProperty("stream").GetBoolean());
+        Assert.Single(json.RootElement.GetProperty("tools").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task CompleteWithTools_RoundTripsToolCallAndResult()
+    {
+        string? body = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            body = reader.ReadToEnd();
+            return (200, """{"choices":[{"message":{"content":"done"}}]}""");
+        };
+        var call = new ToolCall("call_1", "read_file", """{"path":"a.txt"}""");
+        var provider = new OpenAICompatibleProvider(BaseAddress);
+        await provider.CompleteWithToolsAsync(new LlmRequest("test", [
+            new ChatMessage("assistant", "", ToolCalls: [call]),
+            new ChatMessage("tool", "file content", ToolCallId: call.Id, ToolName: call.Name)
+        ]), []);
+
+        using var sent = JsonDocument.Parse(body!);
+        var messages = sent.RootElement.GetProperty("messages");
+        Assert.Equal("call_1", messages[0].GetProperty("tool_calls")[0].GetProperty("id").GetString());
+        Assert.Equal(call.ArgumentsJson, messages[0].GetProperty("tool_calls")[0].GetProperty("function").GetProperty("arguments").GetString());
+        Assert.Equal("call_1", messages[1].GetProperty("tool_call_id").GetString());
+        Assert.Equal("file content", messages[1].GetProperty("content").GetString());
+    }
+
+    [Fact]
+    public async Task SendsCapturedImageAfterToolResult()
+    {
+        string? body = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            body = reader.ReadToEnd();
+            return (200, """{"choices":[{"message":{"content":"done"}}]}""");
+        };
+        var call = new ToolCall("1", "capture_screen", "{}");
+        await new OpenAICompatibleProvider(BaseAddress).CompleteWithToolsAsync(new LlmRequest("test", [
+            new ChatMessage("assistant", "", ToolCalls: [call]),
+            new ChatMessage("tool", "captured", ToolCallId: call.Id, ToolName: call.Name),
+            new ChatMessage("user", "image", Images: [new ChatImage("image/png", "AQID")])
+        ]), []);
+        using var json = JsonDocument.Parse(body!);
+        var messages = json.RootElement.GetProperty("messages");
+        Assert.Equal("tool", messages[1].GetProperty("role").GetString());
+        Assert.Equal("1", messages[1].GetProperty("tool_call_id").GetString());
+        Assert.Equal("user", messages[2].GetProperty("role").GetString());
+        Assert.Equal("data:image/png;base64,AQID", messages[2].GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString());
+    }
+
+    [Fact]
     public async Task ListModelsAsync_Parses_Data_Ids()
     {
         _handler = req =>

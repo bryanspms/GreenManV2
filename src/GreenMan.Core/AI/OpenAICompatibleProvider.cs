@@ -91,12 +91,25 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
     }
 
     public async Task<ChatResponseMetrics> CompleteStreamingAsync(
-        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default)
+        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default) =>
+        (await StreamCoreAsync(request, null, onUpdate, cancellationToken).ConfigureAwait(false)).Metrics;
+
+    public async Task<ToolCallCompletion> CompleteWithToolsStreamingAsync(
+        LlmRequest request, IReadOnlyList<ToolSpec> tools, Func<ChatStreamUpdate, Task> onUpdate,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await StreamCoreAsync(request, tools, onUpdate, cancellationToken).ConfigureAwait(false);
+        return new ToolCallCompletion(result.Metrics.Content, result.Calls, result.Metrics.ModelName,
+            result.Metrics.ElapsedTime, result.Thinking, result.Metrics.TokensPerSecond, result.Metrics.IsTokenRateEstimated);
+    }
+
+    private async Task<(ChatResponseMetrics Metrics, IReadOnlyList<ToolCall> Calls, string Thinking)> StreamCoreAsync(
+        LlmRequest request, IReadOnlyList<ToolSpec>? tools, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(onUpdate);
         var started = Stopwatch.GetTimestamp();
-        var body = CreateChatRequest(request, null);
+        var body = CreateChatRequest(request, tools);
         body.Stream = true;
         body.StreamOptions = new StreamOptions(true);
         async Task<HttpResponseMessage> SendAsync()
@@ -125,6 +138,8 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         using var reader = new StreamReader(stream);
         var content = new StringBuilder();
+        var thinking = new StringBuilder();
+        var toolCalls = new SortedDictionary<int, ToolStreamBuilder>();
         var data = new StringBuilder();
         TimeSpan? firstToken = null;
         int? promptTokens = null, completionTokens = null;
@@ -153,7 +168,7 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
                 if (usage.TryGetProperty("completion_tokens", out var completion) && completion.ValueKind == JsonValueKind.Number && completion.TryGetInt32(out var c)) completionTokens = c;
             }
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array) return;
-            foreach (var choice in choices.EnumerateArray())
+            foreach (var choice in tools is null ? choices.EnumerateArray() : choices.EnumerateArray().Take(1))
             {
                 if (!choice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object) continue;
                 foreach (var (name, kind) in new[] { ("reasoning_content", ChatStreamKind.Thinking), ("reasoning", ChatStreamKind.Thinking), ("content", ChatStreamKind.Content) })
@@ -164,7 +179,29 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
                     if (string.IsNullOrEmpty(text)) continue;
                     firstToken ??= Stopwatch.GetElapsedTime(started);
                     if (kind == ChatStreamKind.Content) content.Append(text);
+                    else thinking.Append(text);
                     await onUpdate(new ChatStreamUpdate(kind, text)).ConfigureAwait(false);
+                }
+                if (tools is not null && delta.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var call in calls.EnumerateArray())
+                    {
+                        if (!call.TryGetProperty("index", out var indexValue) || !indexValue.TryGetInt32(out var index) || index < 0 || index >= 128)
+                            throw new JsonException("Provider returned an invalid tool call index.");
+                        if (!toolCalls.TryGetValue(index, out var item))
+                            toolCalls[index] = item = new ToolStreamBuilder();
+                        if (call.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                            item.Id.Append(id.GetString());
+                        if (call.TryGetProperty("function", out var function) && function.ValueKind == JsonValueKind.Object)
+                        {
+                            if (function.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String)
+                                item.Name.Append(name.GetString());
+                            if (function.TryGetProperty("arguments", out var arguments) && arguments.ValueKind == JsonValueKind.String)
+                                item.Arguments.Append(arguments.GetString());
+                        }
+                        if (item.Id.Length > 1024 || item.Name.Length > 1024 || item.Arguments.Length > 1024 * 1024)
+                            throw new InvalidDataException("Streamed tool call exceeds its size limit.");
+                    }
                 }
             }
         }
@@ -188,9 +225,23 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
             if (!completed) throw new IOException("Provider response stream ended before completion.");
         }
         var elapsed = Stopwatch.GetElapsedTime(started);
-        return new ChatResponseMetrics(elapsed, firstToken ?? TimeSpan.Zero, promptTokens ?? 0,
+        var metrics = new ChatResponseMetrics(elapsed, firstToken ?? TimeSpan.Zero, promptTokens ?? 0,
             completionTokens ?? 0, Kind, model ?? request.Model, content.ToString(),
             EstimateTokenRate(completionTokens, elapsed), IsTokenRateEstimated: true);
+        var parsedCalls = toolCalls.Values.Select(call =>
+        {
+            if (call.Id.Length == 0 || call.Name.Length == 0 || call.Arguments.Length == 0)
+                throw new JsonException("Provider returned an incomplete tool call.");
+            return new ToolCall(call.Id.ToString(), call.Name.ToString(), call.Arguments.ToString());
+        }).ToArray();
+        return (metrics, parsedCalls, thinking.ToString());
+    }
+
+    private sealed class ToolStreamBuilder
+    {
+        public StringBuilder Id { get; } = new();
+        public StringBuilder Name { get; } = new();
+        public StringBuilder Arguments { get; } = new();
     }
 
     private static double? EstimateTokenRate(int? tokens, TimeSpan elapsed) =>
@@ -218,7 +269,10 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
 
         var choice = payload?.Choices?.FirstOrDefault();
         var toolCalls = choice?.Message?.ToolCalls?
-            .Select(tc => new ToolCall(tc.Id ?? string.Empty, tc.Function?.Name ?? string.Empty, tc.Function?.Arguments ?? "{}"))
+            .Select(tc => new ToolCall(
+                !string.IsNullOrWhiteSpace(tc.Id) ? tc.Id : throw new JsonException("Tool call is missing an id."),
+                !string.IsNullOrWhiteSpace(tc.Function?.Name) ? tc.Function.Name : throw new JsonException("Tool call is missing a name."),
+                tc.Function.Arguments ?? throw new JsonException("Tool call is missing arguments.")))
             .ToArray() ?? [];
 
         return new ToolCallCompletion(choice?.Message?.Content, toolCalls, payload?.Model ?? request.Model, elapsed);
@@ -241,7 +295,10 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
                     ? (object)new[] { new ChatContentPart("text", m.Content, null) }
                         .Concat(m.Images.Select(image => new ChatContentPart(
                             "image_url", null, new ImageUrl($"data:{image.MediaType};base64,{image.Base64Data}")))).ToArray()
-                    : m.Content)).ToList(),
+                    : m.Content,
+                m.ToolCalls?.Select(call => new ChatRequestToolCall(call.Id, "function",
+                    new ChatRequestFunctionCall(call.Name, call.ArgumentsJson))).ToArray(),
+                m.ToolCallId)).ToList(),
             Tools = tools is { Count: > 0 }
                 ? tools.Select(t => new ChatCompletionTool(t)).ToList()
                 : null,
@@ -294,7 +351,18 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
 
     private sealed record ChatCompletionMessage(
         [property: JsonPropertyName("role")] string Role,
-        [property: JsonPropertyName("content")] object Content);
+        [property: JsonPropertyName("content")] object Content,
+        [property: JsonPropertyName("tool_calls")] IReadOnlyList<ChatRequestToolCall>? ToolCalls,
+        [property: JsonPropertyName("tool_call_id")] string? ToolCallId);
+
+    private sealed record ChatRequestToolCall(
+        [property: JsonPropertyName("id")] string Id,
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("function")] ChatRequestFunctionCall Function);
+
+    private sealed record ChatRequestFunctionCall(
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("arguments")] string Arguments);
 
     private sealed record ChatContentPart(
         [property: JsonPropertyName("type")] string Type,

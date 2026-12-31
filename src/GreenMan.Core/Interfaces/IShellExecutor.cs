@@ -1,6 +1,11 @@
 namespace GreenMan.Core.Interfaces;
 
-public record ShellExecutionResult(int ExitCode, string StandardOutput, string StandardError);
+public record ShellExecutionResult(
+    int ExitCode,
+    string StandardOutput,
+    string StandardError,
+    bool StandardOutputTruncated = false,
+    bool StandardErrorTruncated = false);
 
 public interface IShellExecutor
 {

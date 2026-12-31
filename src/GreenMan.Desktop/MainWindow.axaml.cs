@@ -46,6 +46,9 @@ public partial class MainWindow : Window
     {
         var promptInput = this.FindControl<TextBox>("PromptInput");
         var sendButton = this.FindControl<Button>("SendButton");
+        var stopButton = this.FindControl<Button>("StopButton");
+        var approveButton = this.FindControl<Button>("ApproveButton");
+        var rejectButton = this.FindControl<Button>("RejectButton");
         var chatModeButton = this.FindControl<Button>("ChatModeButton");
         var assistantModeButton = this.FindControl<Button>("AssistantModeButton");
         var settingsButton = this.FindControl<Button>("SettingsButton");
@@ -99,6 +102,12 @@ public partial class MainWindow : Window
         {
             sendButton.Click += (_, _) => _ = SendAsync();
         }
+        if (stopButton is not null)
+            stopButton.Click += (_, _) => _viewModel.StopSending();
+        if (approveButton is not null)
+            approveButton.Click += (_, _) => _viewModel.ResolveApproval(true);
+        if (rejectButton is not null)
+            rejectButton.Click += (_, _) => _viewModel.ResolveApproval(false);
 
         if (chatModeButton is not null)
         {

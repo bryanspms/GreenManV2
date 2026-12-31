@@ -68,8 +68,7 @@ public sealed class OllamaProvider : ILlmProvider
         ArgumentNullException.ThrowIfNull(request);
 
         var stopwatch = Stopwatch.GetTimestamp();
-        var messages = request.Messages.Select(m => new OllamaRequestMessage(
-            m.Role, m.Content, m.Images?.Select(image => image.Base64Data).ToArray())).ToArray();
+        var messages = CreateMessages(request);
         using var response = await _http.PostAsJsonAsync("api/chat", new OllamaChatRequest(request.Model, messages, Stream: false), JsonOptions, cancellationToken)
             .ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
@@ -93,22 +92,36 @@ public sealed class OllamaProvider : ILlmProvider
     }
 
     public async Task<ChatResponseMetrics> CompleteStreamingAsync(
-        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default)
+        LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default) =>
+        (await StreamCoreAsync(request, null, onUpdate, cancellationToken).ConfigureAwait(false)).Metrics;
+
+    public async Task<ToolCallCompletion> CompleteWithToolsStreamingAsync(
+        LlmRequest request, IReadOnlyList<ToolSpec> tools, Func<ChatStreamUpdate, Task> onUpdate,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await StreamCoreAsync(request, tools, onUpdate, cancellationToken).ConfigureAwait(false);
+        return new ToolCallCompletion(result.Metrics.Content, result.Calls, result.Metrics.ModelName,
+            result.Metrics.ElapsedTime, result.Thinking, result.Metrics.TokensPerSecond);
+    }
+
+    private async Task<(ChatResponseMetrics Metrics, IReadOnlyList<ToolCall> Calls, string Thinking)> StreamCoreAsync(
+        LlmRequest request, IReadOnlyList<ToolSpec>? tools, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(onUpdate);
         var started = Stopwatch.GetTimestamp();
-        var messages = request.Messages.Select(m => new OllamaRequestMessage(
-            m.Role, m.Content, m.Images?.Select(image => image.Base64Data).ToArray())).ToArray();
+        var messages = CreateMessages(request);
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "api/chat")
         {
-            Content = JsonContent.Create(new OllamaChatRequest(request.Model, messages, Stream: true), options: JsonOptions)
+            Content = JsonContent.Create(new OllamaChatRequest(request.Model, messages, Stream: true, CreateTools(tools)), options: JsonOptions)
         };
         using var response = await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         using var reader = new StreamReader(stream);
         var content = new StringBuilder();
+        var thinking = new StringBuilder();
+        var calls = new List<ToolCall>();
         TimeSpan? firstToken = null;
         OllamaChatResponse? final = null;
         while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
@@ -122,6 +135,7 @@ public sealed class OllamaProvider : ILlmProvider
             if (!string.IsNullOrEmpty(chunk.Message?.Thinking))
             {
                 firstToken ??= Stopwatch.GetElapsedTime(started);
+                thinking.Append(chunk.Message.Thinking);
                 await onUpdate(new ChatStreamUpdate(ChatStreamKind.Thinking, chunk.Message.Thinking)).ConfigureAwait(false);
             }
             if (!string.IsNullOrEmpty(chunk.Message?.Content))
@@ -129,6 +143,14 @@ public sealed class OllamaProvider : ILlmProvider
                 firstToken ??= Stopwatch.GetElapsedTime(started);
                 content.Append(chunk.Message.Content);
                 await onUpdate(new ChatStreamUpdate(ChatStreamKind.Content, chunk.Message.Content)).ConfigureAwait(false);
+            }
+            if (tools is not null && chunk.Message?.ToolCalls is { } emitted)
+            {
+                foreach (var call in emitted)
+                {
+                    if (calls.Count >= 128) throw new InvalidDataException("Too many streamed tool calls.");
+                    calls.Add(ParseToolCall(call, calls.Count));
+                }
             }
             if (chunk.Done)
             {
@@ -138,13 +160,57 @@ public sealed class OllamaProvider : ILlmProvider
         }
         if (final is null)
             throw new IOException("Ollama response stream ended before completion.");
-        return new ChatResponseMetrics(Stopwatch.GetElapsedTime(started), firstToken ?? TimeSpan.Zero,
+        var metrics = new ChatResponseMetrics(Stopwatch.GetElapsedTime(started), firstToken ?? TimeSpan.Zero,
             final.PromptEvalCount ?? 0, final.EvalCount ?? 0, Kind, final.Model ?? request.Model,
             content.ToString(), GetTokenRate(final.EvalCount, final.EvalDuration));
+        return (metrics, calls, thinking.ToString());
     }
 
     private static double? GetTokenRate(int? tokens, long? durationNanoseconds) =>
         tokens is > 0 && durationNanoseconds is > 0 ? tokens.Value * 1_000_000_000d / durationNanoseconds.Value : null;
+
+    public async Task<ToolCallCompletion> CompleteWithToolsAsync(
+        LlmRequest request, IReadOnlyList<ToolSpec>? tools = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var started = Stopwatch.GetTimestamp();
+        var body = new OllamaChatRequest(request.Model, CreateMessages(request), false, CreateTools(tools));
+        using var response = await _http.PostAsJsonAsync("api/chat", body, JsonOptions, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        var payload = await response.Content.ReadFromJsonAsync<OllamaChatResponse>(JsonOptions, cancellationToken).ConfigureAwait(false)
+            ?? throw new JsonException("Ollama returned an empty response.");
+        var calls = payload.Message?.ToolCalls?.Select(ParseToolCall).ToArray() ?? [];
+        return new ToolCallCompletion(payload.Message?.Content, calls, payload.Model ?? request.Model,
+            Stopwatch.GetElapsedTime(started), payload.Message?.Thinking, GetTokenRate(payload.EvalCount, payload.EvalDuration));
+    }
+
+    private static ToolCall ParseToolCall(OllamaResponseToolCall call, int index)
+    {
+        if (string.IsNullOrWhiteSpace(call.Function?.Name) || call.Function.Arguments.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Ollama returned an invalid tool call.");
+        var arguments = call.Function.Arguments.GetRawText();
+        if (arguments.Length > 1024 * 1024) throw new InvalidDataException("Tool call arguments exceed the size limit.");
+        return new ToolCall(string.IsNullOrWhiteSpace(call.Id) ? $"ollama_{index}" : call.Id, call.Function.Name, arguments);
+    }
+
+    private static OllamaTool[]? CreateTools(IReadOnlyList<ToolSpec>? tools) =>
+        tools?.Select(tool => new OllamaTool("function",
+            new OllamaToolSpec(tool.Name, tool.Description, ParseJsonObject(tool.ParametersJsonSchema)))).ToArray();
+
+    private static OllamaRequestMessage[] CreateMessages(LlmRequest request) =>
+        request.Messages.Select(m => new OllamaRequestMessage(
+            m.Role, m.Content, m.Images?.Select(image => image.Base64Data).ToArray(),
+            m.ToolCalls?.Select((call, index) => new OllamaRequestToolCall("function",
+                new OllamaRequestFunction(index, call.Name, ParseJsonObject(call.ArgumentsJson)))).ToArray(),
+            m.ToolName, string.IsNullOrEmpty(m.Thinking) ? null : m.Thinking)).ToArray();
+
+    private static JsonElement ParseJsonObject(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Tool arguments and schemas must be JSON objects.");
+        return document.RootElement.Clone();
+    }
 
     private static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
@@ -181,12 +247,31 @@ public sealed class OllamaProvider : ILlmProvider
     private sealed record OllamaChatRequest(
         [property: JsonPropertyName("model")] string Model,
         [property: JsonPropertyName("messages")] IReadOnlyList<OllamaRequestMessage> Messages,
-        [property: JsonPropertyName("stream")] bool Stream);
+        [property: JsonPropertyName("stream")] bool Stream,
+        [property: JsonPropertyName("tools"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<OllamaTool>? Tools = null);
 
     private sealed record OllamaRequestMessage(
         [property: JsonPropertyName("role")] string Role,
         [property: JsonPropertyName("content")] string Content,
-        [property: JsonPropertyName("images"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Images);
+        [property: JsonPropertyName("images"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Images,
+        [property: JsonPropertyName("tool_calls"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<OllamaRequestToolCall>? ToolCalls,
+        [property: JsonPropertyName("tool_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ToolName,
+        [property: JsonPropertyName("thinking"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Thinking);
+
+    private sealed record OllamaTool(
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("function")] OllamaToolSpec Function);
+    private sealed record OllamaToolSpec(
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("description")] string Description,
+        [property: JsonPropertyName("parameters")] JsonElement Parameters);
+    private sealed record OllamaRequestToolCall(
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("function")] OllamaRequestFunction Function);
+    private sealed record OllamaRequestFunction(
+        [property: JsonPropertyName("index")] int Index,
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("arguments")] JsonElement Arguments);
 
     private sealed record OllamaChatResponse(
         [property: JsonPropertyName("model")] string? Model,
@@ -199,7 +284,15 @@ public sealed class OllamaProvider : ILlmProvider
     private sealed record OllamaChatMessage(
         [property: JsonPropertyName("role")] string? Role,
         [property: JsonPropertyName("content")] string? Content,
-        [property: JsonPropertyName("thinking")] string? Thinking);
+        [property: JsonPropertyName("thinking")] string? Thinking,
+        [property: JsonPropertyName("tool_calls")] IReadOnlyList<OllamaResponseToolCall>? ToolCalls);
+
+    private sealed record OllamaResponseToolCall(
+        [property: JsonPropertyName("id")] string? Id,
+        [property: JsonPropertyName("function")] OllamaResponseFunction? Function);
+    private sealed record OllamaResponseFunction(
+        [property: JsonPropertyName("name")] string? Name,
+        [property: JsonPropertyName("arguments")] JsonElement Arguments);
 
     private sealed record OllamaErrorResponse(
         [property: JsonPropertyName("error")] string? Error);

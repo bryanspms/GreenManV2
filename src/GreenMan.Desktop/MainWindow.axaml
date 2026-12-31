@@ -22,7 +22,7 @@
     <Grid RowDefinitions="64,* ,42">
         <Border Grid.Row="0" BorderThickness="0,0,0,1"
                 BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
-            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto" Margin="16,12">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto,Auto" Margin="16,12">
                 <ComboBox x:Name="ModelDropdown"
                           Grid.Column="0"
                           Width="270"
@@ -39,13 +39,16 @@
                     </StackPanel>
                 </Border>
 
-                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                <CheckBox Grid.Column="3" Content="Record" IsChecked="{Binding RecordApprovedActions, Mode=TwoWay}"
+                          IsEnabled="{Binding CanSend}" ToolTip.Tip="{Binding RecordTooltip}"
+                          VerticalAlignment="Center" Margin="0,0,12,0" />
+                <StackPanel Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
                     <Ellipse Width="10" Height="10" Fill="{Binding StatusColor}" Margin="0,0,8,0" />
                     <TextBlock Text="{Binding StatusText}" VerticalAlignment="Center" />
                 </StackPanel>
 
-                <Button x:Name="ThemeButton" Grid.Column="4" Height="36" Content="Theme" Margin="0,0,8,0" />
-                <Button x:Name="SettingsButton" Grid.Column="5" Height="36" Content="Settings" />
+                <Button x:Name="ThemeButton" Grid.Column="5" Height="36" Content="Theme" Margin="0,0,8,0" />
+                <Button x:Name="SettingsButton" Grid.Column="6" Height="36" Content="Settings" />
             </Grid>
         </Border>
 
@@ -76,14 +79,24 @@
 
             <Border Grid.Row="1" BorderThickness="0,1,0,0"
                     BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
-                <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" Margin="24,12">
-                    <StackPanel Grid.Row="0" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,0,0,8">
+                <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto,Auto,Auto" Margin="24,12">
+                    <Border Grid.Row="0" Grid.ColumnSpan="3" IsVisible="{Binding IsApprovalVisible}"
+                            BorderThickness="1" BorderBrush="Orange" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+                        <Grid ColumnDefinitions="*,Auto,Auto">
+                            <TextBox Grid.Column="0" Text="{Binding ApprovalText}" IsReadOnly="True"
+                                     AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="180"
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                            <Button x:Name="ApproveButton" Grid.Column="1" Content="Approve" Margin="8,0,0,0" />
+                            <Button x:Name="RejectButton" Grid.Column="2" Content="Reject" Margin="8,0,0,0" />
+                        </Grid>
+                    </Border>
+                    <StackPanel Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal" Margin="0,0,0,8">
                         <Button x:Name="WorkspaceButton" Content="Workspace..." Margin="0,0,8,0" />
                         <TextBlock Text="{Binding WorkspaceLabel}" TextTrimming="CharacterEllipsis"
                                    MaxWidth="440" VerticalAlignment="Center" />
                         <Button x:Name="AttachButton" Content="Attach files..." Margin="12,0,0,0" />
                     </StackPanel>
-                    <ItemsControl Grid.Row="1" Grid.ColumnSpan="2" ItemsSource="{Binding Attachments}">
+                    <ItemsControl Grid.Row="2" Grid.ColumnSpan="3" ItemsSource="{Binding Attachments}">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
                         </ItemsControl.ItemsPanel>
@@ -100,7 +113,7 @@
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
                     <TextBox x:Name="PromptInput"
-                             Grid.Row="2"
+                             Grid.Row="3"
                              Grid.Column="0"
                              DragDrop.AllowDrop="True"
                              Height="72"
@@ -109,7 +122,7 @@
                              Watermark="Ask Green Man..."
                              Text="{Binding Prompt, Mode=TwoWay}" />
                     <Button x:Name="SendButton"
-                            Grid.Row="2"
+                            Grid.Row="3"
                             Grid.Column="1"
                             Height="72"
                             MinWidth="90"
@@ -118,6 +131,13 @@
                             IsEnabled="{Binding CanSend}"
                             HorizontalContentAlignment="Center"
                             VerticalContentAlignment="Center" />
+                    <Button x:Name="StopButton"
+                            Grid.Row="3"
+                            Grid.Column="2"
+                            Height="72"
+                            Margin="8,0,0,0"
+                            Content="Stop"
+                            IsVisible="{Binding IsSending}" />
                 </Grid>
             </Border>
 

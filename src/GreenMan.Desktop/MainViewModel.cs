@@ -7,6 +7,7 @@ using Avalonia.Threading;
 using GreenMan.Core.AI;
 using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
+using GreenMan.Core.Orchestration;
 using GreenMan.Platform.Linux;
 using GreenMan.Platform.Windows;
 
@@ -89,6 +90,8 @@ public sealed class UiSettingsStore
             new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
         File.WriteAllText(_path, json);
     }
+
+    public string DatasetPath => Path.Combine(Path.GetDirectoryName(_path)!, "dataset.jsonl");
 }
 
 public sealed class MainViewModel : INotifyPropertyChanged
@@ -99,6 +102,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private readonly OllamaProvider _localProvider = new();
     private readonly ProviderRouter _router;
     private readonly ISystemTelemetry _telemetry;
+    private readonly IScreenCapture _screenCapture;
     private readonly DispatcherTimer _telemetryTimer;
     private UiSettings _settings;
     private string _prompt = string.Empty;
@@ -113,13 +117,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _lastElapsed = "Last: --";
     private string _tokenRate = "Speed: -- tk/s";
     private bool _isSending;
+    private CancellationTokenSource? _sendCancellation;
+    private TaskCompletionSource<bool>? _approval;
+    private string _approvalText = string.Empty;
+    private bool _recordApprovedActions;
     private string _cpuText = "CPU: --";
     private string _cpuTemperature = "--";
     private string _gpuText = "GPU: --";
     private string _gpuTemperature = "--";
     private OpenAICompatibleProvider? _cloudProvider;
 
-    public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null)
+    public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
+        IScreenCapture? screenCapture = null)
     {
         _router = router ?? new ProviderRouter();
         _settingsStore = settingsStore ?? new UiSettingsStore();
@@ -138,6 +147,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
             : OperatingSystem.IsWindows()
                 ? new WindowsSystemTelemetry()
                 : throw new PlatformNotSupportedException("System telemetry supports Linux and Windows.");
+        _screenCapture = screenCapture ?? (OperatingSystem.IsLinux()
+            ? new PortalScreenCapture()
+            : new WindowsScreenCapture());
 
         if (router is null)
             _router.Register(ProviderKind.Local, _localProvider);
@@ -294,6 +306,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool CanSend => !IsSending;
 
+    public bool RecordApprovedActions
+    {
+        get => _recordApprovedActions;
+        set => SetField(ref _recordApprovedActions, value);
+    }
+    public string RecordTooltip => $"Save approved actions to {_settingsStore.DatasetPath}. Redaction is best-effort and may miss sensitive information.";
+
+    public bool IsApprovalVisible => _approval is not null;
+    public string ApprovalText
+    {
+        get => _approvalText;
+        private set => SetField(ref _approvalText, value);
+    }
+
     public string CpuText
     {
         get => _cpuText;
@@ -400,7 +426,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Attachments.Clear();
         Prompt = string.Empty;
 
-        if (!_router.TryResolveProvider(SelectedModel, out _))
+        var selectedModel = SelectedModel;
+        if (!_router.TryResolveProvider(selectedModel, out _))
         {
             Messages.Add(new ChatEntry("Assistant", "No provider is available for the selected model."));
             Status = "Offline";
@@ -409,6 +436,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
 
         var stopwatch = Stopwatch.StartNew();
+        using var cancellation = new CancellationTokenSource();
+        _sendCancellation = cancellation;
         IsSending = true;
         TokenRate = "Speed: -- tk/s";
         var activity = new ChatEntry("Activity", "Waiting for the model...", includeInHistory: false);
@@ -423,11 +452,88 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 .Select(m => m.Message ?? new ChatMessage(m.Role == "You" ? "user" : "assistant", m.Content))
                 .ToList();
 
+            if (IsAssistantMode)
+            {
+                history.Insert(0, new ChatMessage("system",
+                    _settings.WorkspacePath is null
+                        ? "No workspace is selected. File tools require absolute paths and approval outside a workspace."
+                        : "A workspace is selected. Relative file paths are resolved within it; use '.' to list its root. " +
+                          "Use tool results to determine whether actions succeeded, and request approval where required."));
+                using var web = new WebSearchService(SearchApiKey);
+                var orchestrator = new AssistantOrchestrator(_router,
+                    new CompositeToolExecutor(
+                        new ShellToolExecutor(new ShellExecutor(), _settings.WorkspacePath),
+                        new WebToolExecutor(web),
+                        new FileSystemToolExecutor(new SafeLocalFileSystem(), _settings.WorkspacePath,
+                            PermissionProfile == "Workspace-Auto" ? GreenMan.Core.Models.PermissionMode.WorkspaceAuto : GreenMan.Core.Models.PermissionMode.Strict),
+                        new ScreenCaptureToolExecutor(_screenCapture),
+                        new WindowToolExecutor(OperatingSystem.IsLinux()
+                            ? new GnomeDBusWindowManager()
+                            : new Win32WindowManager())));
+                var sequenceId = Guid.NewGuid().ToString("N");
+                var recorder = RecordApprovedActions ? new ApprovedActionRecorder(_settingsStore.DatasetPath) : null;
+                ChatEntry? assistantSegment = null;
+                ChatEntry? assistantFirstAnswer = null;
+                ChatStreamKind? assistantPreviousKind = null;
+                GreenMan.Core.Models.ToolCallCompletion? finalCompletion = null;
+                var answer = await orchestrator.RunAsync(
+                    new LlmRequest(selectedModel, history),
+                    (preview, token) => RequestApprovalAsync(preview, selectedModel, recorder is not null, token),
+                    async text => await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        activity.Content = text;
+                        if (text == "Waiting for the model...")
+                        {
+                            assistantSegment = null;
+                            assistantFirstAnswer = null;
+                            assistantPreviousKind = null;
+                        }
+                        if (text.StartsWith("Model:", StringComparison.Ordinal) ||
+                            text.StartsWith("Tool ", StringComparison.Ordinal))
+                            Messages.Add(new ChatEntry("Activity", text, includeInHistory: false));
+                    }),
+                    recorder is null ? null : (step, call, approval, result, token) =>
+                        recorder.AppendAsync(sequenceId, step, selectedModel, call, approval, result, token),
+                    async update => await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        if (assistantPreviousKind != update.Kind)
+                        {
+                            assistantSegment = new ChatEntry(
+                                update.Kind == ChatStreamKind.Thinking ? "Thinking" : "Assistant",
+                                string.Empty, includeInHistory: false);
+                            Messages.Add(assistantSegment);
+                            assistantPreviousKind = update.Kind;
+                            if (update.Kind == ChatStreamKind.Content)
+                                assistantFirstAnswer ??= assistantSegment;
+                        }
+                        assistantSegment!.Content += update.Text;
+                        activity.Content = update.Kind == ChatStreamKind.Thinking ? "Model is thinking..." : "Receiving response...";
+                    }),
+                    completion => { finalCompletion = completion; return Task.CompletedTask; },
+                    cancellationToken: cancellation.Token);
+                if (string.IsNullOrWhiteSpace(answer))
+                    throw new InvalidDataException("The model returned no response text.");
+                if (assistantFirstAnswer is not null)
+                {
+                    assistantFirstAnswer.Message = new ChatMessage("assistant", answer);
+                    assistantFirstAnswer.IncludeInHistory = true;
+                }
+                else
+                    Messages.Add(new ChatEntry("Assistant", answer));
+                activity.Content = "Response complete.";
+                LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
+                TokenRate = finalCompletion?.TokensPerSecond is double assistantRate
+                    ? $"Speed: {(finalCompletion.IsTokenRateEstimated ? "~" : "")}{assistantRate:F1} tk/s"
+                    : "Speed: -- tk/s";
+                UpdateStatusForSelection();
+                return;
+            }
+
             var response = await _router.CompleteStreamingAsync(
                 new LlmRequest(
-                    SelectedModel,
+                    selectedModel,
                     history,
-                    SelectedModel.StartsWith("local:", StringComparison.OrdinalIgnoreCase)
+                    selectedModel.StartsWith("local:", StringComparison.OrdinalIgnoreCase)
                         ? ProviderKind.Local
                         : ProviderKind.Cloud),
                 async update => await Dispatcher.UIThread.InvokeAsync(() =>
@@ -444,7 +550,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     }
                     currentSegment!.Content += update.Text;
                     activity.Content = update.Kind == ChatStreamKind.Thinking ? "Model is thinking..." : "Receiving response...";
-                }));
+                }), cancellation.Token);
 
             if (firstAnswer is not null)
             {
@@ -462,6 +568,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 : "Speed: -- tk/s";
             UpdateStatusForSelection();
         }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            activity.Content = "Request stopped.";
+            LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
+        }
         catch (Exception ex)
         {
             activity.Content = $"Request failed: {ex.Message}";
@@ -471,7 +582,45 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         finally
         {
+            _sendCancellation = null;
             IsSending = false;
+        }
+    }
+
+    public void StopSending() => _sendCancellation?.Cancel();
+
+    public void ResolveApproval(bool approved) => _approval?.TrySetResult(approved);
+
+    private async Task<bool> RequestApprovalAsync(ToolApproval preview, string model, bool recording, CancellationToken cancellationToken)
+    {
+        var decision = await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ApprovalText = $"Tool: {preview.ToolName}\n{preview.Target}" +
+                (preview.Diff is null ? "" : $"\n{preview.Diff}") +
+                $"\nOutput will be sent to the selected {(model.StartsWith("cloud:", StringComparison.OrdinalIgnoreCase) ? "cloud" : "local")} model. " +
+                "Redaction is best-effort; do not approve actions that expose secrets." +
+                (recording ? $"\nIf approved, this action will be saved to {_settingsStore.DatasetPath}. Redaction may miss sensitive information." : "");
+            _approval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            OnPropertyChanged(nameof(IsApprovalVisible));
+            return _approval;
+        });
+        using var registration = cancellationToken.Register(() => decision.TrySetCanceled(cancellationToken));
+        try
+        {
+            return await decision.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (_approval == decision)
+                {
+                    _approval = null;
+                    ApprovalText = string.Empty;
+                    OnPropertyChanged(nameof(IsApprovalVisible));
+                }
+            });
         }
     }
 

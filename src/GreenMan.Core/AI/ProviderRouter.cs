@@ -89,6 +89,19 @@ public sealed class ProviderRouter
         return RouteAsync(request, onUpdate, cancellationToken);
     }
 
+    public Task<ToolCallCompletion> CompleteWithToolsAsync(
+        LlmRequest request, IReadOnlyList<ToolSpec> tools, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(tools);
+        if (!TrySplit(request.Model, out var kind, out var bareModelId))
+            throw new InvalidOperationException($"Model id '{request.Model}' must have a provider prefix.");
+        if (!_providers.TryGetValue(kind, out var provider))
+            throw new InvalidOperationException($"No provider registered for model kind '{kind}'.");
+
+        return provider.CompleteWithToolsAsync(request with { Model = bareModelId, Kind = kind }, tools, cancellationToken);
+    }
+
     private Task<ChatResponseMetrics> RouteAsync(
         LlmRequest request, Func<ChatStreamUpdate, Task>? onUpdate, CancellationToken cancellationToken)
     {

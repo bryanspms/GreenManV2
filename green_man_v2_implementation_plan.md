@@ -167,6 +167,30 @@ flowchart LR
 
 ## Phase 6: Agentic Tools (Desktop, Web, File Write, Shell) & JSONL
 
+**Current progress:** Assistant mode streams model responses and tool activity, limits each prompt to eight tool calls, and offers Stop and inline approvals. Filesystem, shell, web, window, and screen-capture tools are implemented.
+
+* **Permissions:** Strict automatically allows reads within the selected workspace and asks before changes. Workspace-Auto also permits workspace edits without approval. Deletes, shell commands, web requests, window changes, and paths outside the workspace require approval. Outside-workspace mutations ask first to read the target for a preview, then separately to perform the change. Approvals do not prevent other processes from changing files concurrently.
+* **Files:** Paths containing symbolic links or reparse points are rejected. Text reads and writes are limited to 256 KiB; deletion is limited to 20 MiB. `patch_file` replaces exactly one occurrence of `old_text`, rather than accepting a unified patch. The displayed write/patch preview is a unified diff; the actual target path is displayed separately. Linux filesystem tools require `openat2` support (Linux 5.6 or newer) and mounted `/proc`.
+* **Web:** Enter a Brave Search API key in **Settings → Search API key** and click **Save** for `web_search`. Approved page fetches accept public HTTP(S) addresses only, do not follow redirects, and are limited to 256 KiB and 15 seconds. Search queries are sent to Brave; other fetched URLs are sent to their respective servers.
+* **Recording:** The **Record** checkbox opt-in saves explicitly approved actions to `dataset.jsonl` in GreenMan's local application data directory. Redaction is best-effort and may miss sensitive information; review recordings before sharing them.
+* **Screen capture:** Ask Assistant mode to describe the screen and use a vision-capable model. Every capture requires explicit approval; the screenshot is then sent to the selected model, including cloud providers. Screenshots cannot be redacted and may contain sensitive information. The image is not saved in the action dataset or subsequent chat history, but the Linux desktop portal may save its own screenshot file. Linux uses the desktop screenshot portal and may show another system dialog; Windows captures the virtual desktop. Captures are limited to 20 MiB; Windows also limits desktop size to 32 million pixels. Screen content protected by the OS or applications may be unavailable.
+* **Platform validation:** Linux filesystem operations, the GNOME bridge protocol, and the screenshot portal protocol have automated coverage. The GNOME window extension must be installed and enabled separately as described below; it is not required for screenshots and has not been exercised in a live desktop session. Windows window, filesystem, and screenshot implementations compile but have not been runtime-tested on Windows.
+
+#### GNOME window bridge setup
+
+The bridge supports GNOME Shell versions 45–51. From the repository root, copy the extension into the current user's GNOME extensions directory:
+
+```bash
+mkdir -p "$HOME/.local/share/gnome-shell/extensions/greenman-windows@greenman.local"
+cp src/GreenMan.Platform.Linux/gnome-extension/greenman-windows@greenman.local/{metadata.json,extension.js} \
+  "$HOME/.local/share/gnome-shell/extensions/greenman-windows@greenman.local/"
+gnome-extensions enable greenman-windows@greenman.local
+```
+
+If GNOME does not discover the newly installed extension, log out and back in, then run the enable command again. The same extension files are included under `gnome-extension/` in build and publish output. Disable it with `gnome-extensions disable greenman-windows@greenman.local`.
+
+The bridge exposes window operations on the user's session D-Bus; other applications in the same session can also call it without GreenMan's approval bar. Enable it only in a trusted desktop session.
+
 ### Chunk 6.1 — OS Window Management (`IWindowManager`)
 * **Linux:** `GnomeDBusWindowManager` via `Tmds.DBus` (`greenman-windows@greenman.local`).
 * **Windows:** `Win32WindowManager` via P/Invoke (`EnumWindows`, `SetForegroundWindow`, `MoveWindow`).

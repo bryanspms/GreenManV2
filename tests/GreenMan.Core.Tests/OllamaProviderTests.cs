@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using GreenMan.Core.AI;
 using GreenMan.Core.Interfaces;
+using GreenMan.Core.Models;
 using Xunit;
 
 namespace GreenMan.Core.Tests;
@@ -78,6 +79,95 @@ public sealed class OllamaProviderTests : IAsyncLifetime
     }
 
     public Task InitializeAsync() => Task.CompletedTask;
+
+    [Fact]
+    public async Task CompleteWithToolsStreaming_CollectsThinkingAndToolCalls()
+    {
+        string? sent = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            sent = reader.ReadToEnd();
+            return (200, """
+                {"message":{"thinking":"Checking."},"done":false}
+                {"message":{"tool_calls":[{"function":{"index":0,"name":"read_file","arguments":{"path":"a.txt"}}}]},"done":false}
+                {"model":"test","done":true,"eval_count":10,"eval_duration":2000000000}
+
+                """);
+        };
+        var updates = new List<ChatStreamUpdate>();
+        var provider = new OllamaProvider(BaseAddress);
+        var previous = new ToolCall("earlier", "read_file", """{"path":"old.txt"}""");
+        var result = await provider.CompleteWithToolsStreamingAsync(
+            new LlmRequest("test", [
+                new ChatMessage("assistant", "", ToolCalls: [previous], Thinking: "Earlier reasoning."),
+                new ChatMessage("tool", "content", ToolCallId: previous.Id, ToolName: previous.Name)
+            ]),
+            [new ToolSpec("read_file", "Read", """{"type":"object"}""")],
+            update => { updates.Add(update); return Task.CompletedTask; });
+
+        Assert.Equal("Checking.", result.Thinking);
+        Assert.Equal(5d, result.TokensPerSecond);
+        Assert.Equal(ChatStreamKind.Thinking, Assert.Single(updates).Kind);
+        Assert.Equal("read_file", Assert.Single(result.ToolCalls).Name);
+        using var json = JsonDocument.Parse(sent!);
+        Assert.True(json.RootElement.GetProperty("stream").GetBoolean());
+        var messages = json.RootElement.GetProperty("messages");
+        Assert.Equal("Earlier reasoning.", messages[0].GetProperty("thinking").GetString());
+        Assert.Equal(0, messages[0].GetProperty("tool_calls")[0].GetProperty("function").GetProperty("index").GetInt32());
+        Assert.Equal("read_file", messages[1].GetProperty("tool_name").GetString());
+    }
+
+    [Fact]
+    public async Task CompleteWithTools_RoundTripsToolCallAndResult()
+    {
+        string? body = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            body = reader.ReadToEnd();
+            return (200, """{"model":"test","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}}""");
+        };
+        var call = new ToolCall("previous", "read_file", """{"path":"a.txt"}""");
+        var provider = new OllamaProvider(BaseAddress);
+        var result = await provider.CompleteWithToolsAsync(new LlmRequest("test", [
+            new ChatMessage("assistant", "", ToolCalls: [call]),
+            new ChatMessage("tool", "file content", ToolCallId: call.Id, ToolName: call.Name)
+        ]), [new ToolSpec("read_file", "Read a file", """{"type":"object"}""")]);
+
+        var returned = Assert.Single(result.ToolCalls);
+        Assert.Equal("read_file", returned.Name);
+        using var args = JsonDocument.Parse(returned.ArgumentsJson);
+        Assert.Equal("a.txt", args.RootElement.GetProperty("path").GetString());
+        using var sent = JsonDocument.Parse(body!);
+        var messages = sent.RootElement.GetProperty("messages");
+        Assert.Equal("a.txt", messages[0].GetProperty("tool_calls")[0].GetProperty("function").GetProperty("arguments").GetProperty("path").GetString());
+        Assert.Equal("read_file", messages[1].GetProperty("tool_name").GetString());
+        Assert.Equal(JsonValueKind.Object, sent.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("parameters").ValueKind);
+    }
+
+    [Fact]
+    public async Task SendsCapturedImageAfterToolResult()
+    {
+        string? body = null;
+        _handler = req =>
+        {
+            using var reader = new StreamReader(req.InputStream);
+            body = reader.ReadToEnd();
+            return (200, """{"model":"test","message":{"content":"done"}}""");
+        };
+        var call = new ToolCall("1", "capture_screen", "{}");
+        await new OllamaProvider(BaseAddress).CompleteWithToolsAsync(new LlmRequest("test", [
+            new ChatMessage("assistant", "", ToolCalls: [call]),
+            new ChatMessage("tool", "captured", ToolCallId: call.Id, ToolName: call.Name),
+            new ChatMessage("user", "image", Images: [new ChatImage("image/png", "AQID")])
+        ]), []);
+        using var json = JsonDocument.Parse(body!);
+        var messages = json.RootElement.GetProperty("messages");
+        Assert.Equal("tool", messages[1].GetProperty("role").GetString());
+        Assert.Equal("user", messages[2].GetProperty("role").GetString());
+        Assert.Equal("AQID", messages[2].GetProperty("images")[0].GetString());
+    }
 
     [Fact]
     public async Task ListModelsAsync_Parses_Model_Names_From_Tags()

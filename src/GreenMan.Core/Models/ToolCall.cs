@@ -27,4 +27,7 @@ public sealed record ToolCallCompletion(
     string? Content,
     IReadOnlyList<ToolCall> ToolCalls,
     string Model,
-    TimeSpan Elapsed);
+    TimeSpan Elapsed,
+    string? Thinking = null,
+    double? TokensPerSecond = null,
+    bool IsTokenRateEstimated = false);
