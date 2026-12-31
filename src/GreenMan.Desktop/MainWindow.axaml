@@ -64,10 +64,12 @@
                                     HorizontalAlignment="Stretch"
                                     Background="{DynamicResource ControlFillColorSecondaryBrush}">
                                 <StackPanel>
-                                    <TextBlock Text="{Binding Role}"
-                                               FontSize="11"
-                                               Opacity="0.65"
-                                               Margin="0,0,0,4" />
+                                    <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,4">
+                                        <TextBlock Text="{Binding Role}" FontSize="11" Opacity="0.65" />
+                                        <Button Grid.Column="1" Content="{Binding SpeakLabel}"
+                                                IsVisible="{Binding CanSpeak}" Tag="{Binding}"
+                                                Click="ToggleSpeech" Padding="6,1" />
+                                    </Grid>
                                     <SelectableTextBlock Text="{Binding Content}"
                                                          TextWrapping="Wrap" />
                                 </StackPanel>
@@ -95,6 +97,9 @@
                         <TextBlock Text="{Binding WorkspaceLabel}" TextTrimming="CharacterEllipsis"
                                    MaxWidth="440" VerticalAlignment="Center" />
                         <Button x:Name="AttachButton" Content="Attach files..." Margin="12,0,0,0" />
+                        <Button x:Name="MicrophoneButton" Content="{Binding MicrophoneLabel}"
+                                IsEnabled="{Binding CanUseMicrophone}" Margin="12,0,0,0"
+                                ToolTip.Tip="Record locally, then transcribe into the prompt" />
                     </StackPanel>
                     <ItemsControl Grid.Row="2" Grid.ColumnSpan="3" ItemsSource="{Binding Attachments}">
                         <ItemsControl.ItemsPanel>
@@ -154,31 +159,42 @@
                     BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                     Background="{DynamicResource SettingsPanelBackground}"
                     IsVisible="False">
-                <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*,Auto">
+                <Grid RowDefinitions="Auto,*,Auto">
                     <TextBlock Grid.Row="0" Text="Settings" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,16" />
 
-                    <TextBlock Grid.Row="1" Text="Cloud API base URL" Margin="0,0,0,6" />
-                    <TextBox Grid.Row="2" Text="{Binding CloudApiBase, Mode=TwoWay}" Margin="0,0,0,14" />
-
-                    <TextBlock Grid.Row="3" Text="Cloud API key" Margin="0,0,0,6" />
-                    <TextBox Grid.Row="3" Margin="0,22,0,14"
-                             PasswordChar="*" Text="{Binding ApiKey, Mode=TwoWay}" />
-
-                    <TextBlock Grid.Row="4" Text="Search API key" Margin="0,0,0,6" />
-                    <TextBox Grid.Row="4" Margin="0,22,0,14"
-                             PasswordChar="*" Text="{Binding SearchApiKey, Mode=TwoWay}" />
-
-                    <TextBlock Grid.Row="5" Text="Permission profile" Margin="0,0,0,6" />
-                    <ComboBox x:Name="PermissionCombo"
-                              Grid.Row="5"
-                              Margin="0,22,0,14"
-                              HorizontalAlignment="Stretch"
-                              SelectedItem="{Binding PermissionProfile, Mode=TwoWay}">
-                        <x:String>Strict</x:String>
-                        <x:String>Workspace-Auto</x:String>
-                    </ComboBox>
-
-                    <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right">
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Cloud API base URL" />
+                            <TextBox Text="{Binding CloudApiBase, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Cloud API key" />
+                            <TextBox PasswordChar="*" Text="{Binding ApiKey, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Search API key" />
+                            <TextBox PasswordChar="*" Text="{Binding SearchApiKey, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Permission profile" />
+                            <ComboBox x:Name="PermissionCombo" HorizontalAlignment="Stretch" Margin="0,0,0,8"
+                                      SelectedItem="{Binding PermissionProfile, Mode=TwoWay}">
+                                <x:String>Strict</x:String>
+                                <x:String>Workspace-Auto</x:String>
+                            </ComboBox>
+                            <CheckBox Content="Auto-Speak assistant replies" IsChecked="{Binding AutoSpeak, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <TextBlock Text="Piper voice (Linux)" TextWrapping="Wrap" />
+                            <ComboBox x:Name="PiperVoiceCombo" HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding PiperVoices}"
+                                      SelectedItem="{Binding SelectedPiperVoice, Mode=TwoWay}"
+                                      ToolTip.Tip="{Binding PiperModelPath}" />
+                            <TextBlock Text="{Binding PiperVoiceStatus}" TextWrapping="Wrap" />
+                            <TextBox Text="{Binding PiperModelPath, Mode=TwoWay}" Watermark="/path/to/voice.onnx" />
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
+                                <Button x:Name="BrowsePiperVoiceButton" Content="Browse..." />
+                                <Button x:Name="RefreshPiperVoicesButton" Content="Refresh voices" />
+                            </StackPanel>
+                            <TextBlock Text="whisper-cli executable" />
+                            <TextBox Text="{Binding WhisperExecutable, Mode=TwoWay}" Watermark="whisper-cli" Margin="0,0,0,8" />
+                            <TextBlock Text="Whisper GGML model" />
+                            <TextBox Text="{Binding WhisperModelPath, Mode=TwoWay}" Watermark="/path/to/ggml-model.bin" Margin="0,0,0,8" />
+                        </StackPanel>
+                    </ScrollViewer>
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                         <Button x:Name="CloseSettingsButton" Content="Close" Margin="0,0,8,0" />
                         <Button x:Name="SaveSettingsButton" Content="Save" />
                     </StackPanel>

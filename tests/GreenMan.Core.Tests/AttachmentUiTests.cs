@@ -91,6 +91,51 @@ public sealed class AttachmentUiTests
         }
     }
 
+    private sealed class FakeSpeech : ITextToSpeechService
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Spoken { get; private set; }
+        public async Task SpeakAsync(string text, CancellationToken cancellationToken = default)
+        {
+            Spoken = text;
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+    }
+
+    private sealed class FakeRecorder : IAudioRecorder
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Path { get; private set; }
+        public async Task RecordAsync(string outputPath, CancellationToken stopToken)
+        {
+            Path = outputPath;
+            Started.TrySetResult();
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, stopToken); }
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested) { }
+            await File.WriteAllBytesAsync(outputPath, [1, 2]);
+        }
+    }
+
+    private sealed class FakeTranscriber(bool waitForCancellation = false) : ISpeechToTextService
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<string> TranscribeAsync(string audioFilePath, CancellationToken cancellationToken = default)
+        {
+            Assert.True(File.Exists(audioFilePath));
+            Started.TrySetResult();
+            if (waitForCancellation) await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return "recognized speech";
+        }
+    }
+
+    private sealed class FakeSecretStore : ISecretStore
+    {
+        public Task<string?> GetSecretAsync(string key, CancellationToken cancellationToken = default) => Task.FromResult<string?>(null);
+        public Task SetSecretAsync(string key, string value, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DeleteSecretAsync(string key, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
     public sealed class TestApplication
     {
         public static AppBuilder BuildAvaloniaApp() =>
@@ -375,5 +420,189 @@ public sealed class AttachmentUiTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task PiperVoicePickerDiscoversSelectsAndPersistsLocalModels()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-voices-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var first = Path.Combine(directory, "first.onnx");
+            var second = Path.Combine(directory, "second.onnx");
+            var incomplete = Path.Combine(directory, "incomplete.onnx");
+            foreach (var path in new[] { first, second, incomplete }) File.WriteAllText(path, "");
+            File.WriteAllText(first + ".json", "{}");
+            File.WriteAllText(second + ".json", "{}");
+
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var vm = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore())
+                {
+                    PiperModelPath = first
+                };
+                var window = new MainWindow(vm);
+                window.Show();
+                window.FindControl<Button>("SettingsButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                var picker = window.FindControl<ComboBox>("PiperVoiceCombo")!;
+                Assert.Equal(first, Assert.IsType<PiperVoice>(picker.SelectedItem).Path);
+                Assert.Contains(vm.PiperVoices, voice => voice.Path == second);
+                Assert.DoesNotContain(vm.PiperVoices, voice => voice.Path == incomplete);
+
+                picker.SelectedItem = vm.PiperVoices.Single(voice => voice.Path == second);
+                Assert.Equal(second, vm.PiperModelPath);
+                await vm.SaveSettingsAsync();
+                Assert.Equal(second, store.Load().PiperModelPath);
+
+                window.FindControl<Button>("RefreshPiperVoicesButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal(second, Assert.IsType<PiperVoice>(picker.SelectedItem).Path);
+                picker.SelectedItem = vm.PiperVoices.Single(voice => voice.Path == "");
+                Assert.Equal("", vm.PiperModelPath);
+                window.Close();
+
+                var restored = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore());
+                restored.RefreshPiperVoices();
+                Assert.Equal(second, restored.SelectedPiperVoice!.Path);
+
+                File.Delete(second);
+                restored.RefreshPiperVoices();
+                Assert.Equal(second, restored.SelectedPiperVoice!.Path);
+                Assert.StartsWith("Configured:", restored.SelectedPiperVoice.Label);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SpeechControlsAndMicrophonePreservePromptAndStopCleanly()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-audio-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var speech = new FakeSpeech();
+                var recorder = new FakeRecorder();
+                var transcriber = new FakeTranscriber();
+                var vm = new MainViewModel(store, startBackground: false, speech: speech,
+                    audioRecorder: recorder, speechToText: transcriber, secretStore: new FakeSecretStore())
+                {
+                    Prompt = "existing",
+                    AutoSpeak = true,
+                    PiperModelPath = "/voice.onnx",
+                    WhisperExecutable = "/whisper-cli",
+                    WhisperModelPath = "/model.bin"
+                };
+                await vm.SaveSettingsAsync();
+                var saved = store.Load();
+                Assert.True(saved.AutoSpeak);
+                Assert.Equal("/voice.onnx", saved.PiperModelPath);
+                Assert.Equal("/whisper-cli", saved.WhisperExecutable);
+                Assert.Equal("/model.bin", saved.WhisperModelPath);
+                var window = new MainWindow(vm);
+                window.Show();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var entry = vm.Messages[0];
+                var speak = window.GetVisualDescendants().OfType<Button>().Single(button => ReferenceEquals(button.Tag, entry));
+                speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await speech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(entry.IsSpeaking);
+                Assert.Equal("Green Man is ready.", speech.Spoken);
+                speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                async Task WaitForSpeechToStop()
+                {
+                    while (entry.IsSpeaking) await Task.Delay(10);
+                }
+                await WaitForSpeechToStop().WaitAsync(TimeSpan.FromSeconds(5));
+
+                speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.True(entry.IsSpeaking);
+                var mic = window.FindControl<Button>("MicrophoneButton")!;
+                mic.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await recorder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(vm.IsRecording);
+                Assert.False(entry.IsSpeaking);
+                speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.Contains(vm.Messages, message => message.Content.Contains("Stop the microphone before playing speech."));
+                Assert.False(vm.CanSend);
+                Assert.Equal("Stop mic", vm.MicrophoneLabel);
+                mic.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await transcriber.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                async Task WaitForTranscription()
+                {
+                    while (vm.IsRecording || vm.IsTranscribing) await Task.Delay(10);
+                }
+                await WaitForTranscription().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("existing recognized speech", vm.Prompt);
+                Assert.False(File.Exists(recorder.Path));
+                Assert.True(vm.CanSend);
+                window.Close();
+
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var autoSpeech = new FakeSpeech();
+                var chat = new MainViewModel(store, startBackground: false, router: router, speech: autoSpeech)
+                {
+                    SelectedModel = "local:test",
+                    Prompt = "hello",
+                    AutoSpeak = true
+                };
+                await chat.SendPromptAsync();
+                await autoSpeech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("Hello world", autoSpeech.Spoken);
+                chat.StopAudio();
+
+                var cancellingRecorder = new FakeRecorder();
+                var cancellingTranscriber = new FakeTranscriber(waitForCancellation: true);
+                var cancelling = new MainViewModel(store, startBackground: false,
+                    audioRecorder: cancellingRecorder, speechToText: cancellingTranscriber);
+                var record = cancelling.ToggleMicrophoneAsync();
+                await cancellingRecorder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await cancelling.ToggleMicrophoneAsync();
+                await cancellingTranscriber.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("Cancel transcription", cancelling.MicrophoneLabel);
+                await cancelling.ToggleMicrophoneAsync();
+                await record.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Empty(cancelling.Prompt);
+                Assert.False(File.Exists(cancellingRecorder.Path));
+                Assert.Contains(cancelling.Messages, m => m.Content == "Transcription cancelled.");
+                cancelling.StopAudio();
+
+                var missingRecorder = new FakeRecorder();
+                var missing = new MainViewModel(store, startBackground: false, audioRecorder: missingRecorder);
+                await missing.ToggleMicrophoneAsync();
+                Assert.False(missing.IsRecording);
+                Assert.False(missingRecorder.Started.Task.IsCompleted);
+                Assert.Contains(missing.Messages, m => m.Content.Contains("whisper-cli was not found", StringComparison.Ordinal));
+                missing.StopAudio();
+
+                var closingRecorder = new FakeRecorder();
+                var closingTranscriber = new FakeTranscriber();
+                var closing = new MainViewModel(store, startBackground: false,
+                    audioRecorder: closingRecorder, speechToText: closingTranscriber);
+                var closingWindow = new MainWindow(closing);
+                closingWindow.Show();
+                var closingRecord = closing.ToggleMicrophoneAsync();
+                await closingRecorder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                closingWindow.Close();
+                await closingRecord.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(closingTranscriber.Started.Task.IsCompleted);
+                Assert.False(File.Exists(closingRecorder.Path));
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 }

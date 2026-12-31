@@ -27,6 +27,7 @@ public partial class MainWindow : Window
         _isDark = _viewModel.ThemeVariant.Equals("Dark", StringComparison.OrdinalIgnoreCase);
         ApplyTheme();
         WireUi();
+        Closed += (_, _) => _viewModel.StopAudio();
     }
 
     private void InitializeComponent()
@@ -59,11 +60,20 @@ public partial class MainWindow : Window
         var chatScrollViewer = this.FindControl<ScrollViewer>("ChatScrollViewer");
         var workspaceButton = this.FindControl<Button>("WorkspaceButton");
         var attachButton = this.FindControl<Button>("AttachButton");
+        var microphoneButton = this.FindControl<Button>("MicrophoneButton");
+        var browsePiperVoiceButton = this.FindControl<Button>("BrowsePiperVoiceButton");
+        var refreshPiperVoicesButton = this.FindControl<Button>("RefreshPiperVoicesButton");
 
         if (workspaceButton is not null)
             workspaceButton.Click += async (_, _) => await SelectWorkspaceAsync();
         if (attachButton is not null)
             attachButton.Click += async (_, _) => await SelectFilesAsync();
+        if (microphoneButton is not null)
+            microphoneButton.Click += async (_, _) => await _viewModel.ToggleMicrophoneAsync();
+        if (browsePiperVoiceButton is not null)
+            browsePiperVoiceButton.Click += async (_, _) => await SelectPiperVoiceAsync();
+        if (refreshPiperVoicesButton is not null)
+            refreshPiperVoicesButton.Click += (_, _) => _viewModel.RefreshPiperVoices();
 
         if (promptInput is not null)
         {
@@ -121,7 +131,11 @@ public partial class MainWindow : Window
 
         if (settingsButton is not null && settingsPanel is not null)
         {
-            settingsButton.Click += (_, _) => settingsPanel.IsVisible = !settingsPanel.IsVisible;
+            settingsButton.Click += (_, _) =>
+            {
+                if (!settingsPanel.IsVisible) _viewModel.RefreshPiperVoices();
+                settingsPanel.IsVisible = !settingsPanel.IsVisible;
+            };
         }
 
         if (closeSettingsButton is not null && settingsPanel is not null)
@@ -214,6 +228,30 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task SelectPiperVoiceAsync()
+    {
+        try
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Choose a Piper voice model",
+                AllowMultiple = false,
+                FileTypeFilter = [new FilePickerFileType("Piper voice model") { Patterns = ["*.onnx"] }]
+            });
+            if (files.Count == 0) return;
+            var path = files[0].TryGetLocalPath()
+                ?? throw new InvalidOperationException("The selected voice does not have a local path.");
+            if (!File.Exists(path + ".json"))
+                throw new InvalidOperationException("The voice requires a matching .onnx.json configuration file.");
+            _viewModel.PiperModelPath = path;
+            _viewModel.RefreshPiperVoices();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+        {
+            _viewModel.ReportPiperVoiceError($"Could not select Piper voice: {ex.Message}");
+        }
+    }
+
     private async Task AttachItemsAsync(IEnumerable<IStorageItem> items)
     {
         foreach (var item in items)
@@ -295,5 +333,11 @@ public partial class MainWindow : Window
     {
         if (sender is Button { Tag: DocumentReadResult attachment })
             _viewModel.Attachments.Remove(attachment);
+    }
+
+    private async void ToggleSpeech(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: ChatEntry entry })
+            await _viewModel.ToggleSpeechAsync(entry);
     }
 }

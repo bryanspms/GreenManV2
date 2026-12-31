@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Avalonia.Threading;
 using GreenMan.Core.AI;
+using GreenMan.Core.Audio;
 using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
 using GreenMan.Core.Orchestration;
@@ -16,6 +17,7 @@ namespace GreenMan.Desktop;
 public sealed class ChatEntry : INotifyPropertyChanged
 {
     private string _content;
+    private bool _isSpeaking;
 
     public ChatEntry(string role, string content, ChatMessage? message = null, bool includeInHistory = true)
     {
@@ -40,6 +42,19 @@ public sealed class ChatEntry : INotifyPropertyChanged
     public ChatMessage? Message { get; set; }
     public bool IncludeInHistory { get; set; }
     public bool IsUser => Role == "You";
+    public bool CanSpeak => Role == "Assistant";
+    public bool IsSpeaking
+    {
+        get => _isSpeaking;
+        set
+        {
+            if (_isSpeaking == value) return;
+            _isSpeaking = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSpeaking)));
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SpeakLabel)));
+        }
+    }
+    public string SpeakLabel => IsSpeaking ? "Stop speaking" : "Speak";
 }
 
 public sealed class UiSettings
@@ -48,6 +63,15 @@ public sealed class UiSettings
     public string PermissionProfile { get; set; } = "Strict";
     public string ThemeVariant { get; set; } = "Light";
     public string? WorkspacePath { get; set; }
+    public bool AutoSpeak { get; set; }
+    public string PiperModelPath { get; set; } = "";
+    public string WhisperModelPath { get; set; } = "";
+    public string WhisperExecutable { get; set; } = "whisper-cli";
+}
+
+public sealed record PiperVoice(string Label, string Path)
+{
+    public override string ToString() => Label;
 }
 
 public sealed class UiSettingsStore
@@ -103,6 +127,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private readonly ProviderRouter _router;
     private readonly ISystemTelemetry _telemetry;
     private readonly IScreenCapture _screenCapture;
+    private readonly ITextToSpeechService _speech;
+    private readonly IAudioRecorder _audioRecorder;
+    private readonly ISpeechToTextService? _speechToText;
+    private readonly SemaphoreSlim _speechGate = new(1, 1);
+    private readonly CancellationTokenSource _audioLifetime = new();
     private readonly DispatcherTimer _telemetryTimer;
     private UiSettings _settings;
     private string _prompt = string.Empty;
@@ -126,21 +155,39 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _gpuText = "GPU: --";
     private string _gpuTemperature = "--";
     private OpenAICompatibleProvider? _cloudProvider;
+    private bool _autoSpeak;
+    private string _piperModelPath = "";
+    private PiperVoice? _selectedPiperVoice;
+    private string _piperVoiceStatus = "";
+    private bool _refreshingPiperVoices;
+    private string _whisperModelPath = "";
+    private string _whisperExecutable = "whisper-cli";
+    private bool _isRecording;
+    private bool _isTranscribing;
+    private CancellationTokenSource? _recordingStop;
+    private CancellationTokenSource? _transcriptionCancel;
+    private CancellationTokenSource? _speechCancellation;
+    private ChatEntry? _speakingEntry;
 
     public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
-        IScreenCapture? screenCapture = null)
+        IScreenCapture? screenCapture = null, ITextToSpeechService? speech = null, IAudioRecorder? audioRecorder = null,
+        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null)
     {
         _router = router ?? new ProviderRouter();
         _settingsStore = settingsStore ?? new UiSettingsStore();
         _settings = _settingsStore.Load();
         _cloudApiBase = _settings.CloudApiBase;
         _permissionProfile = _settings.PermissionProfile;
+        _autoSpeak = _settings.AutoSpeak;
+        _piperModelPath = _settings.PiperModelPath ?? "";
+        _whisperModelPath = _settings.WhisperModelPath ?? "";
+        _whisperExecutable = _settings.WhisperExecutable ?? "whisper-cli";
 
-        _secretStore = OperatingSystem.IsLinux()
+        _secretStore = secretStore ?? (OperatingSystem.IsLinux()
             ? new LinuxSecretStore()
             : OperatingSystem.IsWindows()
                 ? new WindowsSecretStore()
-                : throw new PlatformNotSupportedException("GreenMan supports Linux and Windows.");
+                : throw new PlatformNotSupportedException("GreenMan supports Linux and Windows."));
 
         _telemetry = OperatingSystem.IsLinux()
             ? new LinuxSystemTelemetry()
@@ -150,6 +197,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _screenCapture = screenCapture ?? (OperatingSystem.IsLinux()
             ? new PortalScreenCapture()
             : new WindowsScreenCapture());
+        _speech = speech ?? (OperatingSystem.IsLinux()
+            ? new LinuxTextToSpeechService(() => PiperModelPath)
+            : new WindowsTextToSpeechService());
+        _audioRecorder = audioRecorder ?? (OperatingSystem.IsLinux() ? new LinuxAudioRecorder() : new WindowsAudioRecorder());
+        _speechToText = speechToText;
 
         if (router is null)
             _router.Register(ProviderKind.Local, _localProvider);
@@ -176,6 +228,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ObservableCollection<string> Models { get; }
     public ObservableCollection<ChatEntry> Messages { get; }
     public ObservableCollection<DocumentReadResult> Attachments { get; } = [];
+    public ObservableCollection<PiperVoice> PiperVoices { get; } = [];
     public string WorkspaceLabel => string.IsNullOrEmpty(_settings.WorkspacePath)
         ? "Choose workspace" : _settings.WorkspacePath;
 
@@ -300,11 +353,114 @@ public sealed class MainViewModel : INotifyPropertyChanged
         private set
         {
             if (SetField(ref _isSending, value))
+            {
                 OnPropertyChanged(nameof(CanSend));
+                OnPropertyChanged(nameof(CanUseMicrophone));
+            }
         }
     }
 
-    public bool CanSend => !IsSending;
+    public bool CanSend => !IsSending && !IsRecording && !IsTranscribing;
+
+    public bool AutoSpeak { get => _autoSpeak; set => SetField(ref _autoSpeak, value); }
+    public string PiperModelPath
+    {
+        get => _piperModelPath;
+        set
+        {
+            if (SetField(ref _piperModelPath, value))
+            {
+                _selectedPiperVoice = PiperVoices.FirstOrDefault(voice => voice.Path == value);
+                OnPropertyChanged(nameof(SelectedPiperVoice));
+            }
+        }
+    }
+    public PiperVoice? SelectedPiperVoice
+    {
+        get => _selectedPiperVoice;
+        set
+        {
+            if (!_refreshingPiperVoices && value is not null && SetField(ref _selectedPiperVoice, value))
+                PiperModelPath = value.Path;
+        }
+    }
+    public string PiperVoiceStatus { get => _piperVoiceStatus; private set => SetField(ref _piperVoiceStatus, value); }
+
+    public void RefreshPiperVoices()
+    {
+        var paths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var errors = new List<string>();
+        var dataDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "piper", "voices");
+        var directories = new List<(string Path, bool Recursive)> { (Environment.CurrentDirectory, false), (dataDirectory, true) };
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(PiperModelPath))
+            {
+                var configuredDirectory = Path.GetDirectoryName(Path.GetFullPath(PiperModelPath));
+                if (configuredDirectory is not null) directories.Add((configuredDirectory, false));
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            errors.Add($"Invalid configured model path: {ex.Message}");
+        }
+
+        foreach (var (directory, recursive) in directories.Distinct())
+        {
+            try
+            {
+                if (!Directory.Exists(directory)) continue;
+                var options = new EnumerationOptions
+                {
+                    RecurseSubdirectories = recursive,
+                    AttributesToSkip = FileAttributes.ReparsePoint,
+                    IgnoreInaccessible = false
+                };
+                foreach (var path in Directory.EnumerateFiles(directory, "*.onnx", options))
+                    if (File.Exists(path + ".json")) paths.Add(Path.GetFullPath(path));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                errors.Add($"Could not scan {directory}: {ex.Message}");
+            }
+        }
+
+        var current = PiperModelPath;
+        _refreshingPiperVoices = true;
+        try
+        {
+            PiperVoices.Clear();
+            PiperVoices.Add(new PiperVoice("System default (espeak-ng)", ""));
+            foreach (var path in paths.OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+                PiperVoices.Add(new PiperVoice($"{Path.GetFileNameWithoutExtension(path)} - {Path.GetDirectoryName(path)}", path));
+            if (current.Length > 0 && !PiperVoices.Any(voice => voice.Path == current))
+                PiperVoices.Add(new PiperVoice($"Configured: {current}", current));
+            _selectedPiperVoice = PiperVoices.First(voice => voice.Path == current);
+        }
+        finally { _refreshingPiperVoices = false; }
+        OnPropertyChanged(nameof(SelectedPiperVoice));
+        PiperVoiceStatus = errors.Count > 0 ? string.Join(" ", errors) :
+            paths.Count == 0 ? "No local Piper voices found. Browse to an installed .onnx voice." :
+            $"{paths.Count} local Piper voice(s) found.";
+    }
+
+    public void ReportPiperVoiceError(string message) => PiperVoiceStatus = message;
+
+    public string WhisperModelPath { get => _whisperModelPath; set => SetField(ref _whisperModelPath, value); }
+    public string WhisperExecutable { get => _whisperExecutable; set => SetField(ref _whisperExecutable, value); }
+    public bool IsRecording
+    {
+        get => _isRecording;
+        private set { if (SetField(ref _isRecording, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); } }
+    }
+    public bool IsTranscribing
+    {
+        get => _isTranscribing;
+        private set { if (SetField(ref _isTranscribing, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); } }
+    }
+    public string MicrophoneLabel => IsRecording ? "Stop mic" : IsTranscribing ? "Cancel transcription" : "Mic";
+    public bool CanUseMicrophone => !IsSending;
 
     public bool RecordApprovedActions
     {
@@ -412,7 +568,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public async Task SendPromptAsync()
     {
-        if (IsSending) return;
+        if (!CanSend) return;
         var prompt = Prompt.Trim();
         if (string.IsNullOrEmpty(prompt) && Attachments.Count == 0)
         {
@@ -519,13 +675,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     assistantFirstAnswer.IncludeInHistory = true;
                 }
                 else
-                    Messages.Add(new ChatEntry("Assistant", answer));
+                {
+                    assistantFirstAnswer = new ChatEntry("Assistant", answer);
+                    Messages.Add(assistantFirstAnswer);
+                }
                 activity.Content = "Response complete.";
                 LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
                 TokenRate = finalCompletion?.TokensPerSecond is double assistantRate
                     ? $"Speed: {(finalCompletion.IsTokenRateEstimated ? "~" : "")}{assistantRate:F1} tk/s"
                     : "Speed: -- tk/s";
                 UpdateStatusForSelection();
+                if (AutoSpeak) _ = SpeakEntryAsync(assistantFirstAnswer);
                 return;
             }
 
@@ -567,6 +727,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 ? $"Speed: {(response.IsTokenRateEstimated ? "~" : "")}{rate:F1} tk/s"
                 : "Speed: -- tk/s";
             UpdateStatusForSelection();
+            if (AutoSpeak && firstAnswer is not null) _ = SpeakEntryAsync(firstAnswer);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -588,6 +749,117 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     public void StopSending() => _sendCancellation?.Cancel();
+
+    public async Task ToggleSpeechAsync(ChatEntry entry)
+    {
+        if (!entry.CanSpeak) return;
+        if (IsRecording)
+        {
+            Messages.Add(new ChatEntry("System", "Stop the microphone before playing speech.", includeInHistory: false));
+            return;
+        }
+        if (ReferenceEquals(_speakingEntry, entry))
+        {
+            _speechCancellation?.Cancel();
+            return;
+        }
+        await SpeakEntryAsync(entry);
+    }
+
+    private async Task SpeakEntryAsync(ChatEntry entry)
+    {
+        var text = entry.Message?.Content ?? entry.Content;
+        if (string.IsNullOrWhiteSpace(text)) return;
+        _speechCancellation?.Cancel();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_audioLifetime.Token);
+        _speechCancellation = cancellation;
+        _speakingEntry = entry;
+        entry.IsSpeaking = true;
+        var acquired = false;
+        try
+        {
+            await _speechGate.WaitAsync(cancellation.Token);
+            acquired = true;
+            await _speech.SpeakAsync(text, cancellation.Token);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or
+                                   System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException or
+                                   NotSupportedException or ArgumentException or OperationCanceledException)
+        {
+            Messages.Add(new ChatEntry("System", $"Speech playback failed: {ex.Message}", includeInHistory: false));
+        }
+        finally
+        {
+            if (acquired) _speechGate.Release();
+            entry.IsSpeaking = false;
+            if (ReferenceEquals(_speechCancellation, cancellation))
+            {
+                _speechCancellation = null;
+                _speakingEntry = null;
+            }
+        }
+    }
+
+    public async Task ToggleMicrophoneAsync()
+    {
+        if (IsRecording) { _recordingStop?.Cancel(); return; }
+        if (IsTranscribing) { _transcriptionCancel?.Cancel(); return; }
+        if (!CanUseMicrophone) return;
+        try
+        {
+            ISpeechToTextService transcription;
+            if (_speechToText is not null) transcription = _speechToText;
+            else
+            {
+                var whisper = new WhisperSpeechToTextService(WhisperModelPath.Trim(), WhisperExecutable.Trim());
+                whisper.EnsureAvailable();
+                transcription = whisper;
+            }
+            using var temp = new TemporaryAudioDirectory();
+            using var recording = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            using var transcriptionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_audioLifetime.Token);
+            _recordingStop = recording;
+            _transcriptionCancel = transcriptionCancellation;
+            IsRecording = true;
+            _speechCancellation?.Cancel();
+            await _speechGate.WaitAsync(recording.Token);
+            _speechGate.Release();
+            if (_audioLifetime.IsCancellationRequested) return;
+            await _audioRecorder.RecordAsync(temp.File("recording.wav"), recording.Token);
+            IsRecording = false;
+            if (_audioLifetime.IsCancellationRequested) return;
+            IsTranscribing = true;
+            var text = await transcription.TranscribeAsync(temp.File("recording.wav"), transcriptionCancellation.Token);
+            transcriptionCancellation.Token.ThrowIfCancellationRequested();
+            Prompt = string.IsNullOrWhiteSpace(Prompt) ? text : Prompt.TrimEnd() + " " + text;
+        }
+        catch (OperationCanceledException) when (_audioLifetime.IsCancellationRequested || _transcriptionCancel?.IsCancellationRequested == true)
+        {
+            if (!_audioLifetime.IsCancellationRequested)
+                Messages.Add(new ChatEntry("System", "Transcription cancelled.", includeInHistory: false));
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or
+                                   System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException or
+                                   NotSupportedException or ArgumentException or OperationCanceledException)
+        {
+            Messages.Add(new ChatEntry("System", $"Microphone input failed: {ex.Message}", includeInHistory: false));
+        }
+        finally
+        {
+            _recordingStop = null;
+            _transcriptionCancel = null;
+            IsRecording = false;
+            IsTranscribing = false;
+        }
+    }
+
+    public void StopAudio()
+    {
+        _audioLifetime.Cancel();
+        _recordingStop?.Cancel();
+        _speechCancellation?.Cancel();
+    }
 
     public void ResolveApproval(bool approved) => _approval?.TrySetResult(approved);
 
@@ -628,6 +900,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         _settings.CloudApiBase = CloudApiBase.Trim();
         _settings.PermissionProfile = PermissionProfile;
+        _settings.AutoSpeak = AutoSpeak;
+        _settings.PiperModelPath = PiperModelPath.Trim();
+        _settings.WhisperModelPath = WhisperModelPath.Trim();
+        _settings.WhisperExecutable = WhisperExecutable.Trim();
         _settingsStore.Save(_settings);
 
         await _secretStore.SetSecretAsync("cloud-api-key", ApiKey);

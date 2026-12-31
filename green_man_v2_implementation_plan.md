@@ -224,6 +224,18 @@ The bridge exposes window operations on the user's session D-Bus; other applicat
 
 ## Phase 7: Voice Output (TTS) & Microphone Input (STT)
 
+**Current progress:** Assistant replies have **Speak / Stop speaking** controls and an opt-in **Auto-Speak** setting. **Mic** starts a recording; **Stop mic** stops it and transcribes the audio locally into the prompt without sending it. Recordings stop automatically after 60 seconds. While transcription is running, the same control can cancel it.
+
+Audio remains local: transcription uses `whisper-cli`, not the selected cloud provider. Temporary recordings, Piper audio, and transcripts are kept in a user-private temporary directory and removed after use; a crash or forced termination may leave temporary files behind. Transcribed text is sent to the selected model only when the user sends the prompt. Speech output is audible to others nearby.
+
+**Setup:**
+* Linux speech uses `espeak-ng` by default. To use Piper instead, install `piper` and `aplay` on `PATH`, then select a local voice in Settings. GreenMan looks in the current directory, the configured model's directory, and `~/.local/share/piper/voices` (or `$XDG_DATA_HOME/piper/voices`) and its subdirectories. Use **Browse** for voices elsewhere, or enter a model path directly; the `.onnx.json` configuration must be beside the `.onnx` file. **Refresh voices** updates the list, and **System default** returns to `espeak-ng`. Voices are not downloaded automatically.
+* Linux microphone recording requires `arecord` from `alsa-utils` and a configured ALSA input device. Windows uses NAudio for recording and the installed Windows speech voices for output.
+* On either platform, install/build [whisper.cpp](https://github.com/ggml-org/whisper.cpp), obtain a compatible GGML model, and set **whisper-cli executable** and **Whisper GGML model** in Settings. The executable defaults to `whisper-cli` on `PATH`; an absolute executable path may also be used. No models are downloaded automatically.
+* Run `dotnet run --project src/GreenMan.Desktop -- --check-audio` to check tool and model configuration without recording or playing audio. The command exits nonzero when a prerequisite is missing; it does not test the audio devices.
+
+Linux recording, playback, and transcription orchestration have automated tests using simulated audio tools. The real microphone and Windows audio devices have not been runtime-tested in this environment.
+
 ### Chunk 7.1 — Local Text-to-Speech (`ITextToSpeechService`)
 * Linux: `piper` (with `espeak-ng` fallback). Windows: `System.Speech.Synthesis` or `piper`.
 * Speaker toggle on messages + global **Auto-Speak** setting.
