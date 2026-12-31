@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Markup.Xaml;
 using Avalonia.Styling;
@@ -7,6 +8,7 @@ using Avalonia.Threading;
 using Avalonia.Platform.Storage;
 using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
+using GreenMan.Desktop.Controls;
 
 namespace GreenMan.Desktop;
 
@@ -14,6 +16,7 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _viewModel;
     private bool _isDark;
+    private AvatarWindow? _avatarWindow;
 
     public MainWindow() : this(new MainViewModel())
     {
@@ -27,7 +30,11 @@ public partial class MainWindow : Window
         _isDark = _viewModel.ThemeVariant.Equals("Dark", StringComparison.OrdinalIgnoreCase);
         ApplyTheme();
         WireUi();
-        Closed += (_, _) => _viewModel.StopAudio();
+        Closed += (_, _) =>
+        {
+            _avatarWindow?.Close();
+            _viewModel.StopAudio();
+        };
     }
 
     private void InitializeComponent()
@@ -64,6 +71,7 @@ public partial class MainWindow : Window
         var browsePiperVoiceButton = this.FindControl<Button>("BrowsePiperVoiceButton");
         var refreshPiperVoicesButton = this.FindControl<Button>("RefreshPiperVoicesButton");
         var refreshGpusButton = this.FindControl<Button>("RefreshGpusButton");
+        var avatarButton = this.FindControl<Button>("AvatarButton");
 
         if (workspaceButton is not null)
             workspaceButton.Click += async (_, _) => await SelectWorkspaceAsync();
@@ -77,6 +85,8 @@ public partial class MainWindow : Window
             refreshPiperVoicesButton.Click += (_, _) => _viewModel.RefreshPiperVoices();
         if (refreshGpusButton is not null)
             refreshGpusButton.Click += async (_, _) => await _viewModel.RefreshGpuChoicesAsync();
+        if (avatarButton is not null)
+            avatarButton.Click += (_, _) => ShowAvatar();
 
         if (promptInput is not null)
         {
@@ -191,6 +201,41 @@ public partial class MainWindow : Window
     private async Task SendAsync()
     {
         await _viewModel.SendPromptAsync();
+    }
+
+    private void ShowAvatar()
+    {
+        if (_avatarWindow is not null)
+        {
+            if (_avatarWindow.WindowState == WindowState.Minimized)
+                _avatarWindow.WindowState = WindowState.Normal;
+            return;
+        }
+
+        var renderer = new HologramAvatarControl();
+        var stateBinding = renderer.Bind(HologramAvatarControl.StateProperty,
+            new Binding(nameof(MainViewModel.AvatarActivity)) { Source = _viewModel });
+        var lipBinding = renderer.Bind(HologramAvatarControl.LipSyncProperty,
+            new Binding(nameof(MainViewModel.LipSyncFrame)) { Source = _viewModel });
+        var window = new AvatarWindow(renderer, _viewModel);
+        window.Closed += (_, _) =>
+        {
+            stateBinding.Dispose();
+            lipBinding.Dispose();
+            if (ReferenceEquals(_avatarWindow, window)) _avatarWindow = null;
+        };
+        try
+        {
+            _avatarWindow = window;
+            window.Show();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException)
+        {
+            _avatarWindow = null;
+            stateBinding.Dispose();
+            lipBinding.Dispose();
+            _viewModel.ReportAttachmentError($"Could not open avatar window: {ex.Message}");
+        }
     }
 
     private async Task SelectWorkspaceAsync()

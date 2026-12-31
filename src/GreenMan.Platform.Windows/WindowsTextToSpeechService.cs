@@ -1,11 +1,17 @@
 using System.Speech.Synthesis;
 using System.Runtime.Versioning;
+using GreenMan.Core.Audio;
 using GreenMan.Core.Interfaces;
+using GreenMan.Core.Models;
 
 namespace GreenMan.Platform.Windows;
 
-public sealed class WindowsTextToSpeechService : ITextToSpeechService
+/// <summary>Lip sync follows System.Speech viseme events; no audio samples are analyzed.</summary>
+public sealed class WindowsTextToSpeechService : ITextToSpeechService, ISpeechAnimationSource
 {
+    public event Action<AvatarLipSyncFrame>? LipSyncFrame;
+    public event Action<bool>? LipSyncAvailable;
+
     public Task SpeakAsync(string text, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
@@ -19,18 +25,46 @@ public sealed class WindowsTextToSpeechService : ITextToSpeechService
     }
 
     [SupportedOSPlatform("windows")]
-    private static async Task SpeakWindowsAsync(string text, CancellationToken cancellationToken)
+    private async Task SpeakWindowsAsync(string text, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var speaker = new SpeechSynthesizer();
         var completed = new TaskCompletionSource<SpeakCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
         speaker.SpeakCompleted += (_, e) => completed.TrySetResult(e);
-        speaker.SetOutputToDefaultAudioDevice();
-        speaker.SpeakAsync(text);
-        using var registration = cancellationToken.Register(speaker.SpeakAsyncCancelAll);
-        var result = await completed.Task.ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (result.Error is not null) throw new IOException("Speech playback failed.", result.Error);
-        if (result.Cancelled) throw new OperationCanceledException("Speech playback was cancelled.");
+        var gate = new Lock();
+        var stopped = false;
+        var receivingVisemes = false;
+        speaker.VisemeReached += (_, e) =>
+        {
+            lock (gate)
+                if (!stopped && !cancellationToken.IsCancellationRequested)
+                {
+                    if (!receivingVisemes)
+                    {
+                        receivingVisemes = true;
+                        LipSync.Publish(LipSyncAvailable, true);
+                    }
+                    LipSync.Publish(LipSyncFrame, SapiVisemeMapper.Map(e.Viseme));
+                }
+        };
+        try
+        {
+            LipSync.Publish(LipSyncAvailable, false);
+            speaker.SetOutputToDefaultAudioDevice();
+            speaker.SpeakAsync(text);
+            using var registration = cancellationToken.Register(speaker.SpeakAsyncCancelAll);
+            var result = await completed.Task.ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (result.Error is not null) throw new IOException("Speech playback failed.", result.Error);
+            if (result.Cancelled) throw new OperationCanceledException("Speech playback was cancelled.");
+        }
+        finally
+        {
+            lock (gate)
+            {
+                stopped = true;
+                LipSync.Publish(LipSyncFrame, default(AvatarLipSyncFrame));
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@ public class ShellToolExecutorTests
     {
         var shell = new FakeShell();
         var executor = new ShellToolExecutor(shell, Path.GetTempPath());
+        Assert.Contains("fresh shell", Assert.Single(executor.Tools).Description);
         var action = await executor.PrepareAsync(
             new ToolCall("1", "run_shell_command", """{"command":"echo hello\nwhoami","timeout_sec":2}"""), default);
 

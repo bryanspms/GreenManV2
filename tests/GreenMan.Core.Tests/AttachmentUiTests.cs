@@ -103,6 +103,23 @@ public sealed class AttachmentUiTests
         }
     }
 
+    private sealed class FakeAnimatedSpeech : ITextToSpeechService, ISpeechAnimationSource
+    {
+        public event Action<AvatarLipSyncFrame>? LipSyncFrame;
+        public event Action<bool>? LipSyncAvailable;
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task SpeakAsync(string text, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+        public void Publish(AvatarLipSyncFrame frame, bool available)
+        {
+            LipSyncAvailable?.Invoke(available);
+            LipSyncFrame?.Invoke(frame);
+        }
+    }
+
     private sealed class FakeRecorder : IAudioRecorder
     {
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -193,6 +210,170 @@ public sealed class AttachmentUiTests
     {
         public static AppBuilder BuildAvaloniaApp() =>
             AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions());
+    }
+
+    [Fact]
+    public async Task AvatarWindowIsIndependentResizableAndRequestsTopmost()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(() =>
+            {
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, secretStore: new FakeSecretStore());
+                var main = new MainWindow(vm);
+                main.Show();
+                var avatar = new AvatarWindow(new Border(), vm);
+                avatar.Show();
+                Assert.True(avatar.IsVisible);
+                Assert.True(avatar.CanResize);
+                Assert.True(avatar.Topmost);
+                Assert.False(avatar.ShowActivated);
+                avatar.Width = 560;
+                avatar.Height = 600;
+                Assert.Equal(560, avatar.Width);
+                Assert.Equal(600, avatar.Height);
+                avatar.Close();
+                Assert.True(main.IsVisible);
+                main.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AvatarButtonReopensOneWindowAndClosesItWithMainWindow()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-lifecycle-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(() =>
+            {
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, secretStore: new FakeSecretStore());
+                var main = new MainWindow(vm);
+                main.Show();
+                var button = main.FindControl<Button>("AvatarButton")!;
+                var field = typeof(MainWindow).GetField("_avatarWindow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                void Click() => button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+
+                Click();
+                var first = Assert.IsType<AvatarWindow>(field.GetValue(main));
+                Assert.True(first.IsVisible);
+                Click();
+                Assert.Same(first, field.GetValue(main));
+                first.Close();
+                Assert.True(main.IsVisible);
+                Assert.Null(field.GetValue(main));
+                Click();
+                var reopened = Assert.IsType<AvatarWindow>(field.GetValue(main));
+                Assert.NotSame(first, reopened);
+                Assert.True(reopened.IsVisible);
+                main.Close();
+                Assert.False(reopened.IsVisible);
+                Assert.Null(field.GetValue(main));
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AvatarReceivesSpeechFramesOnUiThreadAndDiscardsFramesAfterCancellation()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-speech-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var speech = new FakeAnimatedSpeech();
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false,
+                    speech: speech, secretStore: new FakeSecretStore());
+                var avatar = new AvatarWindow(new Border(), vm);
+                avatar.Show();
+                var entry = vm.Messages[0];
+                var speaking = vm.ToggleSpeechAsync(entry);
+                await speech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Contains(avatar.GetVisualDescendants().OfType<TextBlock>(),
+                    text => text.IsVisible && text.Text == "Lip sync unavailable for this voice.");
+
+                var frame = new AvatarLipSyncFrame(.8f, .2f, .7f);
+                await Task.Run(() => speech.Publish(frame, true));
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(frame, vm.LipSyncFrame);
+                Assert.Contains(avatar.GetVisualDescendants().OfType<TextBlock>(),
+                    text => text.IsVisible && text.Text == "Lip sync active (approximate).");
+
+                speech.Publish(new AvatarLipSyncFrame(1, 1, 1), false);
+                await vm.ToggleSpeechAsync(entry);
+                await speaking.WaitAsync(TimeSpan.FromSeconds(5));
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(default, vm.LipSyncFrame);
+                Assert.False(vm.HasAvatarLipSyncStatus);
+                Assert.Equal(AvatarState.Idle, vm.AvatarActivity);
+                avatar.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AssistantReceivesPythonEnvironmentGuidanceWithOrWithoutWorkspace(bool useWorkspace)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-python-guidance-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new ToolProvider("unknown_tool");
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router: router,
+                    secretStore: new FakeSecretStore())
+                {
+                    SelectedModel = "local:test",
+                    SelectedMode = "Assistant",
+                    Prompt = "Set up Python dependencies"
+                };
+                if (useWorkspace) vm.SetWorkspace(directory);
+                await vm.SendPromptAsync();
+                var instruction = Assert.Single(provider.Requests[0].Messages, message => message.Role == "system").Content;
+                Assert.Contains("fresh process", instruction);
+                Assert.Contains("Use tool results", instruction);
+                Assert.Contains(useWorkspace ? "A workspace is selected" : "No workspace is selected", instruction);
+                if (OperatingSystem.IsLinux())
+                {
+                    Assert.Contains("project-local virtual environment", instruction);
+                    Assert.Contains("sudo pip", instruction);
+                    Assert.Contains("externally managed", instruction);
+                }
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]
@@ -429,10 +610,12 @@ public sealed class AttachmentUiTests
                 cancelWindow.Show();
                 var pending = cancelChat.SendPromptAsync();
                 await cancelProvider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(AvatarState.Thinking, cancelChat.AvatarActivity);
                 var stop = cancelWindow.FindControl<Button>("StopButton")!;
                 Assert.True(stop.IsVisible);
                 stop.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(AvatarState.Idle, cancelChat.AvatarActivity);
                 Assert.False(cancelChat.IsSending);
                 Assert.False(stop.IsVisible);
                 Assert.Contains(cancelChat.Messages, m => m.Role == "Activity" && m.Content == "Request stopped.");
@@ -688,9 +871,11 @@ public sealed class AttachmentUiTests
                 window.Show();
                 await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
                 var entry = vm.Messages[0];
+                Assert.Equal(AvatarState.Idle, vm.AvatarActivity);
                 var speak = window.GetVisualDescendants().OfType<Button>().Single(button => ReferenceEquals(button.Tag, entry));
                 speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await speech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(AvatarState.Speaking, vm.AvatarActivity);
                 Assert.True(entry.IsSpeaking);
                 Assert.Equal("Green Man is ready.", speech.Spoken);
                 speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
@@ -699,6 +884,7 @@ public sealed class AttachmentUiTests
                     while (entry.IsSpeaking) await Task.Delay(10);
                 }
                 await WaitForSpeechToStop().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(AvatarState.Idle, vm.AvatarActivity);
 
                 speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 Assert.True(entry.IsSpeaking);
@@ -706,6 +892,7 @@ public sealed class AttachmentUiTests
                 mic.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await recorder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(vm.IsRecording);
+                Assert.Equal(AvatarState.Listening, vm.AvatarActivity);
                 Assert.False(entry.IsSpeaking);
                 speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 Assert.Contains(vm.Messages, message => message.Content.Contains("Stop the microphone before playing speech."));
@@ -747,9 +934,11 @@ public sealed class AttachmentUiTests
                 await cancellingRecorder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 await cancelling.ToggleMicrophoneAsync();
                 await cancellingTranscriber.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(AvatarState.Thinking, cancelling.AvatarActivity);
                 Assert.Equal("Cancel transcription", cancelling.MicrophoneLabel);
                 await cancelling.ToggleMicrophoneAsync();
                 await record.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(AvatarState.Idle, cancelling.AvatarActivity);
                 Assert.Empty(cancelling.Prompt);
                 Assert.False(File.Exists(cancellingRecorder.Path));
                 Assert.Contains(cancelling.Messages, m => m.Content == "Transcription cancelled.");

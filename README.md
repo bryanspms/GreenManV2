@@ -35,6 +35,30 @@ For local chat, install and start Ollama, download a model using `ollama pull <m
 - **Strict** permissions require approval for changes; **Workspace-Auto** also allows edits within the selected workspace without approval. Shell commands, deletes, web requests, window changes, and outside-workspace access require approval. Review each request before approving it.
 - The status bar shows elapsed time, token speed when available, and available system telemetry.
 
+### Holographic avatar
+
+Click **Avatar** to open the green plasma face in a separate window. Move or resize it with the normal window controls; close it independently and click **Avatar** to reopen it. The window requests always-on-top without taking focus when opened. Window managers may ignore that request, and it cannot override secure desktops or exclusive full-screen applications.
+
+The face reflects listening, thinking, and speaking states. Piper speech on Linux provides approximate mouth movement from the generated audio; Windows System.Speech uses viseme events. Linux's default `espeak-ng` voice has no synchronized mouth animation. The window shows when lip sync is unavailable or approximate.
+
+An OpenGL-capable graphical desktop is required. The background is opaque and dark, not transparent. Select **Reduced effects** in the avatar window if rendering is slow; close and reopen the window to retry after an OpenGL error. Rendering and window stacking depend on the graphics driver and desktop compositor; native Windows, X11, and Wayland behavior has not been verified in this development environment.
+
+### Python dependencies in a workspace
+
+Green Man itself is a .NET application; Python is only needed when a workspace project requires it. On modern Ubuntu, the system Python may be externally managed (PEP 668). Do not use `sudo pip`, `sudo python3 -m pip`, or `--break-system-packages` for project dependencies.
+
+If virtual-environment support is missing, install `python3-venv` using the system package manager; on Ubuntu this can be done with `sudo apt install python3-venv`. `python3-pip` is optional for the system interpreter; the virtual environment normally has its own pip. System package installation requires appropriate privileges and user approval.
+
+From the Python project directory containing `requirements.txt`:
+
+```bash
+python3 -m venv .venv
+./.venv/bin/python -m pip --version
+./.venv/bin/python -m pip install -r requirements.txt
+```
+
+Use `./.venv/bin/python` to run the project, or activate the environment with `source .venv/bin/activate` in an interactive shell. Each Assistant shell-tool call starts a new process, so activation and directory changes do not persist between calls; use the environment's Python path and the appropriate working directory for each call. Assistant mode receives this guidance, but models may not follow it; review shell commands before approving them.
+
 ### GPU monitoring
 
 In **Settings → GPU to monitor**, choose a GPU or **Automatic**, then click **Save**. Use **Refresh GPUs** after connecting or disconnecting hardware. Hover over the status-bar telemetry to see the monitored GPU; `--` means a metric is unavailable.

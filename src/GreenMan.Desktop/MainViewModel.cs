@@ -8,6 +8,7 @@ using GreenMan.Core.AI;
 using GreenMan.Core.Audio;
 using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
+using GreenMan.Core.Models;
 using GreenMan.Core.Orchestration;
 using GreenMan.Platform.Linux;
 using GreenMan.Platform.Windows;
@@ -182,6 +183,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private CancellationTokenSource? _transcriptionCancel;
     private CancellationTokenSource? _speechCancellation;
     private ChatEntry? _speakingEntry;
+    private AvatarLipSyncFrame _lipSyncFrame;
+    private string _avatarLipSyncStatus = "";
 
     public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
         IScreenCapture? screenCapture = null, ITextToSpeechService? speech = null, IAudioRecorder? audioRecorder = null,
@@ -373,6 +376,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 OnPropertyChanged(nameof(CanSend));
                 OnPropertyChanged(nameof(CanUseMicrophone));
+                OnPropertyChanged(nameof(AvatarActivity));
             }
         }
     }
@@ -469,13 +473,27 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public bool IsRecording
     {
         get => _isRecording;
-        private set { if (SetField(ref _isRecording, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); } }
+        private set { if (SetField(ref _isRecording, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); OnPropertyChanged(nameof(AvatarActivity)); } }
     }
     public bool IsTranscribing
     {
         get => _isTranscribing;
-        private set { if (SetField(ref _isTranscribing, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); } }
+        private set { if (SetField(ref _isTranscribing, value)) { OnPropertyChanged(nameof(MicrophoneLabel)); OnPropertyChanged(nameof(CanSend)); OnPropertyChanged(nameof(AvatarActivity)); } }
     }
+    public AvatarState AvatarActivity => IsRecording ? AvatarState.Listening :
+        _speakingEntry is not null ? AvatarState.Speaking :
+        IsSending || IsTranscribing ? AvatarState.Thinking : AvatarState.Idle;
+    public AvatarLipSyncFrame LipSyncFrame { get => _lipSyncFrame; private set => SetField(ref _lipSyncFrame, value); }
+    public string AvatarLipSyncStatus
+    {
+        get => _avatarLipSyncStatus;
+        private set
+        {
+            if (SetField(ref _avatarLipSyncStatus, value))
+                OnPropertyChanged(nameof(HasAvatarLipSyncStatus));
+        }
+    }
+    public bool HasAvatarLipSyncStatus => !string.IsNullOrEmpty(AvatarLipSyncStatus);
     public string MicrophoneLabel => IsRecording ? "Stop mic" : IsTranscribing ? "Cancel transcription" : "Mic";
     public bool CanUseMicrophone => !IsSending;
 
@@ -680,11 +698,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
             if (IsAssistantMode)
             {
-                history.Insert(0, new ChatMessage("system",
-                    _settings.WorkspacePath is null
-                        ? "No workspace is selected. File tools require absolute paths and approval outside a workspace."
-                        : "A workspace is selected. Relative file paths are resolved within it; use '.' to list its root. " +
-                          "Use tool results to determine whether actions succeeded, and request approval where required."));
+                var assistantInstructions = _settings.WorkspacePath is null
+                    ? "No workspace is selected. File tools require absolute paths and approval outside a workspace. "
+                    : "A workspace is selected. Relative file paths are resolved within it; use '.' to list its root. ";
+                assistantInstructions += "Use tool results to determine whether actions succeeded, and request approval where required. " +
+                    "Each shell tool call runs in a fresh process, so activation and directory changes do not persist between calls.";
+                if (OperatingSystem.IsLinux())
+                    assistantInstructions += " For Python project dependencies, prefer a project-local virtual environment; " +
+                        "use its Python executable with -m pip rather than sudo pip or sudo python -m pip. " +
+                        "Do not bypass externally managed Python restrictions. If venv support is missing, " +
+                        "explain how to install the appropriate OS package and obtain approval before system changes.";
+                history.Insert(0, new ChatMessage("system", assistantInstructions));
                 using var web = new WebSearchService(SearchApiKey);
                 var orchestrator = new AssistantOrchestrator(_router,
                     new CompositeToolExecutor(
@@ -844,12 +868,34 @@ public sealed class MainViewModel : INotifyPropertyChanged
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_audioLifetime.Token);
         _speechCancellation = cancellation;
         _speakingEntry = entry;
+        LipSyncFrame = default;
+        AvatarLipSyncStatus = "Lip sync unavailable for this voice.";
+        OnPropertyChanged(nameof(AvatarActivity));
         entry.IsSpeaking = true;
         var acquired = false;
+        ISpeechAnimationSource? animation = null;
+        Action<AvatarLipSyncFrame>? frameHandler = null;
+        Action<bool>? availabilityHandler = null;
         try
         {
             await _speechGate.WaitAsync(cancellation.Token);
             acquired = true;
+            if (_speech is ISpeechAnimationSource source)
+            {
+                animation = source;
+                frameHandler = frame => Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_speechCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                        LipSyncFrame = frame;
+                });
+                availabilityHandler = available => Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_speechCancellation, cancellation) && !cancellation.IsCancellationRequested)
+                        AvatarLipSyncStatus = available ? "Lip sync active (approximate)." : "Lip sync unavailable for this voice.";
+                });
+                animation.LipSyncFrame += frameHandler;
+                animation.LipSyncAvailable += availabilityHandler;
+            }
             await _speech.SpeakAsync(text, cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -861,12 +907,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         finally
         {
+            if (animation is not null)
+            {
+                animation.LipSyncFrame -= frameHandler;
+                animation.LipSyncAvailable -= availabilityHandler;
+            }
             if (acquired) _speechGate.Release();
             entry.IsSpeaking = false;
             if (ReferenceEquals(_speechCancellation, cancellation))
             {
                 _speechCancellation = null;
                 _speakingEntry = null;
+                LipSyncFrame = default;
+                AvatarLipSyncStatus = "";
+                OnPropertyChanged(nameof(AvatarActivity));
             }
         }
     }

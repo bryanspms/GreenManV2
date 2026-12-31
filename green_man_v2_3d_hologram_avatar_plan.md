@@ -1,17 +1,35 @@
-# Green Man v2 — 3D Holographic Wireframe Avatar Plan
+# Green Man v2 — Green Plasma Holographic Avatar Plan
 
-**Version:** 1.0.0-draft  
-**Companion Documents:** `Architecture.md`, `Implementation.md`  
+**Version:** 1.1.0-draft
+
+**Companion Documents:** [Architecture](green_man_v2_architecture.md), [Implementation Plan](green_man_v2_implementation_plan.md)
+
 **Target Stack:** C#, .NET 10, Avalonia UI (`OpenGlControlBase`), `Silk.NET.OpenGL`, `SharpGLTF.Core`  
 **Target Platforms:** Linux (Ubuntu / X11 & Wayland), Windows (10/11)
 
 ---
 
+## Implementation status
+
+The application now provides an independent, resizable avatar window with a topmost request, a reduced-effects option, and visible graphics errors. The face is original procedural ray-marched geometry, not an authored GLB or ARKit morph-target model. It uses Avalonia's existing OpenGL bindings; Silk.NET, SharpGLTF, external assets, transparent compositing, and post-process bloom are not required or implemented. The window uses an opaque dark background.
+
+The avatar follows assistant activity. Linux Piper playback provides an RMS-based mouth envelope timed from `aplay` process start; audio-server and device latency are not compensated. Windows System.Speech supplies visemes when available. Linux `espeak-ng` and unsupported WAV files explicitly fall back to speaking without synchronized mouth movement. No microphone or system audio is captured for animation.
+
+Headless tests cover window properties, speech state and signal handling; offscreen OpenGL and shader validation exercise the renderer. These do not verify native window stacking, graphics-driver performance, audible synchronization, or Windows speech: those require testing on the target desktop. Always-on-top is a request and may be ignored by the compositor or superseded by secure or exclusive full-screen windows.
+
+The sections below retain the original proposed architecture and milestones as design context; where they mention a GLB, dependencies, transparent output, or planned verification, the implementation and limitations above take precedence.
+
+---
+
 ## 1. Overview & Goals
 
-This plan adds a **live 3D holographic wireframe head** directly inside `GreenMan.Desktop` with real-time lip-sync driven by TTS audio and subtle animations reflecting the assistant's state (`Idle`, `Listening`, `Thinking`, `Speaking`).
+This plan adds a **live 3D holographic face made of green fire-like plasma** in its own resizable window, separate from the main chat window. The avatar has lip-sync driven by TTS audio where available and subtle animations reflecting the assistant's state (`Idle`, `Listening`, `Thinking`, `Speaking`).
 
-Because the avatar uses a glowing, translucent wireframe aesthetic rather than photorealistic skin, slight approximations in mouth movement feel natural and stylized while keeping GPU/CPU overhead minimal on both Linux and Windows.
+The face should read as flowing, luminous emerald and lime plasma rather than a static green wireframe or photorealistic skin. Animated flame-like wisps, flicker, and glow should preserve recognizable facial features. A wireframe may provide underlying structure, but is not the final appearance. Mouth movement may be approximate; visual effects should have a reduced-cost fallback for less capable hardware.
+
+The avatar window should remain above ordinary application windows without repeatedly stealing focus. Request always-on-top behavior, but do not promise it over secure desktops, exclusive full-screen applications, or on compositors that do not honor the request.
+
+**Review findings before implementation:** The current `ITextToSpeechService` exposes only `SpeakAsync`, not PCM frames, timestamps, or visemes. Linux speech is played by external `espeak-ng` or Piper/`aplay` processes, and Windows speech uses `System.Speech` directly. Audio-driven animation therefore requires explicit playback integration, not just attaching an analyzer. The existing shader example below produces scanlines, not fire or plasma; the plasma effect and its performance must be implemented and validated separately. No avatar asset or avatar window currently exists in the project.
 
 ---
 
@@ -26,14 +44,16 @@ flowchart TB
     end
 
     subgraph Desktop["GreenMan.Desktop (Avalonia UI)"]
+        Window["AvatarWindow\n(resizable, topmost request)"]
         Loader["GlbHeadLoader\n(SharpGLTF.Core)"]
         Asset["greenman_head.glb\n(ARKit Blendshapes)"]
         Ctrl["HologramAvatarControl\n(OpenGlControlBase + Silk.NET.OpenGL)"]
-        Shaders["GLSL Shaders\n(hologram.vert / hologram.frag)"]
+        Shaders["GLSL Shaders\n(green plasma + glow)"]
     end
 
     Audio --> Frame
     Asset --> Loader --> Ctrl
+    Window --> Ctrl
     State --> Ctrl
     Frame --> Ctrl
     Shaders --> Ctrl
@@ -45,7 +65,7 @@ flowchart TB
 
 ```text
 GreenManV2/
-├── HologramAvatarPlan.md
+├── green_man_v2_3d_hologram_avatar_plan.md
 └── src/
     ├── GreenMan.Core/
     │   ├── Models/
@@ -54,6 +74,8 @@ GreenManV2/
     │   └── Audio/
     │       └── AudioEnvelopeAnalyzer.cs
     └── GreenMan.Desktop/
+        ├── AvatarWindow.axaml
+        ├── AvatarWindow.axaml.cs
         ├── Assets/
         │   └── Models/
         │       └── greenman_head.glb
@@ -84,6 +106,7 @@ dotnet add src/GreenMan.Desktop package SharpGLTF.Core
    * `mouthFunnel`
    * `mouthClose` (optional)
    * `eyeBlinkLeft`, `eyeBlinkRight` (optional for idle blinking)
+   * Confirm the asset license permits the project's intended use and distribution, and record attribution if required.
 2. Recommended triangle budget: **1,500 – 4,000 triangles** (dense enough for recognizable facial contours, sparse enough to look like a crisp sci-fi wireframe).
 3. In Blender (optional cleanup):
    * Decimate if polygon count is too dense.
@@ -118,7 +141,9 @@ public readonly record struct AvatarLipSyncFrame(
 
 ---
 
-## 6. Phase 3: GLSL Wireframe Shaders
+## 6. Phase 3: Green Fire-Plasma Shaders
+
+The snippets below illustrate morphing and scanlines only; they are not the finished fire-plasma renderer. Add animated procedural noise and upward-flowing, flame-like wisps, with layered emissive green/lime glow and restrained flicker. Keep the eyes, nose, mouth, and facial silhouette legible through movement. State changes should alter the intensity and motion within the green palette rather than switching to cyan or teal. Provide a simpler green rendering mode if the desired effects exceed the available GPU budget.
 
 ### `hologram.vert` (Vertex Shader — Blendshape Morphing)
 ```glsl
@@ -133,7 +158,7 @@ uniform float uJawOpen;
 uniform float uMouthFunnel;
 uniform float uBlink;
 
-out vec3 vWorldPos;
+out vec3 vModelPos;
 
 void main()
 {
@@ -142,7 +167,7 @@ void main()
              + (aDeltaMouthFunnel * uMouthFunnel)
              + (aDeltaBlink * uBlink);
 
-    vWorldPos = pos;
+    vModelPos = pos;
     gl_Position = uMvp * vec4(pos, 1.0);
 }
 ```
@@ -150,18 +175,18 @@ void main()
 ### `hologram.frag` (Fragment Shader — Scanlines & State Glow)
 ```glsl
 #version 330 core
-in vec3 vWorldPos;
+in vec3 vModelPos;
 
 uniform float uTime;
 uniform float uEnergy;      // 0.0 (quiet) to 1.0 (loud speech)
-uniform vec3 uBaseColor;    // e.g., Emerald green (0.0, 1.0, 0.55)
+uniform vec3 uBaseColor;    // e.g., green plasma (0.05, 0.9, 0.15)
 
 out vec4 FragColor;
 
 void main()
 {
     // Moving horizontal scanlines
-    float scanline = 0.78 + 0.22 * sin(vWorldPos.y * 85.0 - uTime * 4.0);
+    float scanline = 0.78 + 0.22 * sin(vModelPos.y * 85.0 - uTime * 4.0);
     float pulse = 1.0 + (uEnergy * 0.65);
     FragColor = vec4(uBaseColor * scanline * pulse, 0.85);
 }
@@ -171,7 +196,12 @@ void main()
 
 ## 7. Phase 4: Avalonia Control (`HologramAvatarControl`)
 
-Subclass `Avalonia.OpenGL.Controls.OpenGlControlBase` to render directly inside `MainWindow.axaml`:
+Create a separate Avalonia `AvatarWindow` hosting a `HologramAvatarControl` derived from `Avalonia.OpenGL.Controls.OpenGlControlBase`:
+
+* Set `CanResize="True"` and request `Topmost="True"`; use normal window controls so the user can move, resize, and close it. Resizing must update the GL viewport and projection while keeping the face centered and undistorted, including on high-DPI displays.
+* Provide a main-window control to show or reopen the avatar. Closing the avatar must not close Green Man. Opening it must not repeatedly force keyboard focus away from other applications.
+* Window stacking and transparency are subject to the OS, window manager, and compositor. Verify on Windows, Linux X11/XWayland, and native Wayland where available; if topmost or transparency is unsupported, report the limitation and use a readable opaque background rather than claiming success.
+* Treat OpenGL 3.3 support as a prerequisite to validate on each target; handle unavailable contexts or shader compilation errors visibly without crashing the main application.
 
 1. **`OnOpenGlInit(GlInterface gl)`**
    * Initialize `Silk.NET.OpenGL.GL.GetApi(gl.GetProcAddress)`.
@@ -179,35 +209,36 @@ Subclass `Avalonia.OpenGL.Controls.OpenGlControlBase` to render directly inside 
    * Convert triangle indices into unique edge line pairs for clean `GL_LINES` wireframe rendering.
    * Upload base vertex positions and blendshape delta arrays into VBOs/VAOs.
    * Compile and link `hologram.vert` and `hologram.frag`.
-   * Enable additive alpha blending (`GL_SRC_ALPHA`, `GL_ONE`).
+   * Configure blending and any glow passes for the supported framebuffer; verify that the plasma remains legible against light and dark backgrounds.
 2. **`OnOpenGlRender(GlInterface gl, int fb)`**
-   * Clear with transparent alpha (`0, 0, 0, 0`) so the head floats cleanly over your Avalonia UI theme.
+   * Use a transparent background where supported, with an opaque fallback where transparency is unavailable.
    * Smoothly interpolate current blendshape weights (`Lerp`) toward the latest `AvatarLipSyncFrame` so the jaw moves fluidly without jitter.
    * Apply subtle idle breathing (sine-wave vertical drift), optional mouse-cursor yaw/pitch tracking, and periodic eye blinks every 3–6 seconds.
-   * Draw wireframe edges using `glDrawElements(GL_LINES, ...)`.
-   * Call `RequestNextFrameRendering()` for a smooth 60 FPS animation loop.
+   * Draw the face structure and animated green plasma/glow layers; a bare `GL_LINES` wireframe alone does not meet the visual goal.
+   * Request new frames while visible. Target smooth animation, reducing or pausing work when hidden; 60 FPS is a target, not a portability guarantee.
 3. **`OnOpenGlDeinit(GlInterface gl)`**
-   * Dispose VBOs, VAOs, and shader programs cleanly.
+   * Dispose GPU resources cleanly, including when the window closes or its context is recreated.
 
 ---
 
 ## 8. Phase 5: Audio Lip-Sync & Assistant State Integration
 
 ### Real-Time Lip-Sync Progression
-1. **MVP — Audio Envelope (Works with Any TTS):**
-   * As your TTS service plays PCM audio (Piper, KokoroSharp, system TTS, or cloud TTS), `AudioEnvelopeAnalyzer` computes the RMS amplitude every ~16–30 ms.
-   * Map smoothed RMS → `JawOpen` and `Energy`.
+1. **MVP — Audio Envelope:**
+   * Extend the current speech/playback abstraction to expose appropriately timed PCM frames or playback-position events without capturing unrelated system or microphone audio. Piper currently generates a WAV and plays it through `aplay`; `espeak-ng` and Windows System.Speech need their own supported playback integrations.
+   * Compute the RMS amplitude every ~16–30 ms from the audio actually being played, then map smoothed RMS → `JawOpen` and `Energy`. Preserve existing cancellation and temporary-file cleanup.
+   * For a backend that cannot provide a reliable audio signal, show the speaking state without claiming synchronized lip movement.
 2. **Upgraded — Frequency-Band / Viseme Mapping:**
-   * Split audio into low/mid bands (open vowels *AH/OH* → `JawOpen`) and higher bands (*EE/S/F* → `MouthFunnel`), or feed exact `VisemeReceived` timestamps if using a cloud TTS provider that emits them.
+   * Experiment with low/mid and high-frequency energy as an approximate animation heuristic, or use timed viseme events when a selected TTS backend actually provides them. Frequency bands alone cannot reliably identify phonemes.
 
 ### Visual State Table
 
 | `AvatarState` | Color Tint | Scanline Speed | Motion |
 | :--- | :--- | :--- | :--- |
-| **`Idle`** | Soft emerald green | Slow | Gentle breathing float + random blink |
-| **`Listening`** | Bright cyan-green | Medium | Attentive slight forward tilt |
-| **`Thinking`** | Pulsing teal-green | Fast upward sweep | Subtle slow yaw sweep |
-| **`Speaking`** | Vivid emerald green | Audio-reactive | Real-time `JawOpen` / `MouthFunnel` + brightness pulse |
+| **`Idle`** | Soft emerald plasma | Slow | Gentle breathing float + random blink |
+| **`Listening`** | Bright green plasma | Medium | Attentive slight forward tilt |
+| **`Thinking`** | Pulsing deep green | Fast upward sweep | Subtle slow yaw sweep |
+| **`Speaking`** | Vivid lime/emerald plasma | Audio-reactive | `JawOpen` / `MouthFunnel` + brightness pulse where audio timing is available |
 
 ---
 
@@ -215,7 +246,8 @@ Subclass `Avalonia.OpenGL.Controls.OpenGlControlBase` to render directly inside 
 
 | Milestone | Deliverable | Verification Criteria |
 | :--- | :--- | :--- |
-| **M1 — GL Smoke Test** | Render a spinning wireframe cube in `HologramAvatarControl` | Opens cleanly in `MainWindow.axaml` on Linux and Windows with transparent background |
-| **M2 — Load Head Mesh** | Replace cube with `greenman_head.glb` + scanline shaders | Head is centered, crisp green wireframe, smooth 60 FPS idle float |
+| **M1 — Window & GL Smoke Test** | Render a spinning cube in a separate `AvatarWindow` | Window is independently resizable and requests topmost; test stacking and transparency on supported desktop environments and document limitations |
+| **M2 — Green Plasma Head** | Load `greenman_head.glb` and implement animated plasma/glow | Recognizable centered face with green fire-like movement; remains legible and undistorted during resize; reduced-cost fallback works |
 | **M3 — Morph Test** | Add a temporary UI slider bound to `uJawOpen` (`0.0` → `1.0`) | Dragging slider smoothly opens/closes the mouth |
-| **M4 — Live TTS Sync** | Connect `AudioEnvelopeAnalyzer` from TTS playback stream | Mouth opens/closes in sync with speech and settles back to idle during pauses |
+| **M4 — Live TTS Sync** | Connect supported TTS playback signals to `AudioEnvelopeAnalyzer` | For each supported backend, mouth follows audible speech and settles during pauses; unsupported backends use an explicit non-synced fallback |
+| **M5 — Window Lifecycle** | Add show/reopen behavior and resource cleanup | Closing the avatar leaves chat running; reopening works; GPU resources are released; no repeated focus stealing |

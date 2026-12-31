@@ -112,11 +112,13 @@
                     <StackPanel Grid.Row="1" Grid.ColumnSpan="3" Orientation="Horizontal" Margin="0,0,0,8">
                         <Button x:Name="WorkspaceButton" Content="Workspace..." Margin="0,0,8,0" />
                         <TextBlock Text="{Binding WorkspaceLabel}" TextTrimming="CharacterEllipsis"
-                                   MaxWidth="440" VerticalAlignment="Center" />
+                                   ToolTip.Tip="{Binding WorkspaceLabel}" MaxWidth="250" VerticalAlignment="Center" />
                         <Button x:Name="AttachButton" Content="Attach files..." Margin="12,0,0,0" />
                         <Button x:Name="MicrophoneButton" Content="{Binding MicrophoneLabel}"
                                 IsEnabled="{Binding CanUseMicrophone}" Margin="12,0,0,0"
                                 ToolTip.Tip="Record locally, then transcribe into the prompt" />
+                        <Button x:Name="AvatarButton" Content="Avatar" Margin="12,0,0,0"
+                                ToolTip.Tip="Show the avatar window" />
                     </StackPanel>
                     <ItemsControl Grid.Row="2" Grid.ColumnSpan="3" ItemsSource="{Binding Attachments}">
                         <ItemsControl.ItemsPanel>
