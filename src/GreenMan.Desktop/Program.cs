@@ -32,6 +32,7 @@ internal sealed class Program
                         ? new WindowsSystemTelemetry()
                         : throw new PlatformNotSupportedException("System telemetry is supported only on Linux and Windows.");
 
+            telemetry.SelectedGpuId = new UiSettingsStore().Load().SelectedGpuId;
             var snapshot = await telemetry.GetSnapshotAsync();
             Console.WriteLine(
                 $"CPU={snapshot.CpuUsagePercent:F1}% " +

@@ -136,10 +136,185 @@ public sealed class AttachmentUiTests
         public Task DeleteSecretAsync(string key, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
+    private sealed class FakeTelemetry : ISystemTelemetry
+    {
+        public string? SelectedGpuId { get; set; }
+        public Func<string?, Task<SystemMetricsSnapshot>>? Snapshot { get; set; }
+        public List<GpuDeviceInfo> Devices { get; } =
+        [
+            new("pci:0000:01:00.0", "Intel GPU", "Intel"),
+            new("pci:0000:09:00.0", "AMD GPU", "AMD")
+        ];
+        public Task<IReadOnlyList<GpuDeviceInfo>> ListGpusAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<GpuDeviceInfo>>(Devices.ToArray());
+        public Task<SystemMetricsSnapshot> GetSnapshotAsync(CancellationToken cancellationToken = default)
+        {
+            if (Snapshot is not null) return Snapshot(SelectedGpuId);
+            var selected = Devices.FirstOrDefault(device => device.Id == SelectedGpuId);
+            return Task.FromResult(new SystemMetricsSnapshot(12, null, selected is null ? null : 42, selected is null ? null : 55,
+                selected?.Name, DateTimeOffset.UtcNow));
+        }
+    }
+
+    [Fact]
+    public async Task GpuPickerDiscardsTelemetryFromPreviousSelection()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-gpu-race-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var previous = new TaskCompletionSource<SystemMetricsSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var telemetry = new FakeTelemetry
+                {
+                    Snapshot = id => id is null ? previous.Task : Task.FromResult(
+                        new SystemMetricsSnapshot(12, null, 73, 52, "AMD GPU", DateTimeOffset.UtcNow))
+                };
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false,
+                    secretStore: new FakeSecretStore(), telemetry: telemetry);
+                var refresh = vm.RefreshGpuChoicesAsync();
+                vm.SelectedGpu = vm.GpuChoices.Single(choice => choice.Name == "AMD GPU");
+                previous.SetResult(new SystemMetricsSnapshot(12, null, 4, 33, "Old GPU", DateTimeOffset.UtcNow));
+                await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("GPU: 73%", vm.GpuText);
+                Assert.Contains("AMD GPU", vm.GpuTooltip);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     public sealed class TestApplication
     {
         public static AppBuilder BuildAvaloniaApp() =>
             AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions());
+    }
+
+    [Fact]
+    public async Task GpuPickerSelectsPersistsAndPreservesMissingDevice()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-gpu-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var telemetry = new FakeTelemetry();
+                var vm = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore(), telemetry: telemetry);
+                var window = new MainWindow(vm);
+                window.Show();
+                window.FindControl<Button>("SettingsButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                var combo = window.FindControl<ComboBox>("GpuCombo")!;
+                Assert.Null(Assert.IsType<GpuChoice>(combo.SelectedItem).Id);
+                combo.SelectedItem = vm.GpuChoices.Single(choice => choice.Name == "AMD GPU");
+                Assert.Equal("pci:0000:09:00.0", telemetry.SelectedGpuId);
+                Assert.Equal("GPU: 42%", vm.GpuText);
+                Assert.Contains("AMD GPU", vm.GpuTooltip);
+                await vm.SaveSettingsAsync();
+                Assert.Equal(telemetry.SelectedGpuId, store.Load().SelectedGpuId);
+                telemetry.Devices.RemoveAll(device => device.Vendor == "AMD");
+                window.FindControl<Button>("RefreshGpusButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.Equal("pci:0000:09:00.0", telemetry.SelectedGpuId);
+                Assert.StartsWith("Unavailable:", Assert.IsType<GpuChoice>(combo.SelectedItem).Name);
+                Assert.Equal("GPU: --", vm.GpuText);
+                window.Close();
+
+                var nextTelemetry = new FakeTelemetry();
+                nextTelemetry.Devices.RemoveAll(device => device.Vendor == "AMD");
+                var restored = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore(), telemetry: nextTelemetry);
+                await restored.RefreshGpuChoicesAsync();
+                Assert.Equal("pci:0000:09:00.0", nextTelemetry.SelectedGpuId);
+                Assert.StartsWith("Unavailable:", restored.SelectedGpu!.Name);
+                Assert.Contains("no other GPU", restored.GpuSelectionStatus);
+                restored.SelectedGpu = restored.GpuChoices.Single(choice => choice.Id is null);
+                await restored.SaveSettingsAsync();
+                Assert.Null(store.Load().SelectedGpuId);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LongResponseCanScrollFullyIntoView()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-scroll-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, secretStore: new FakeSecretStore());
+                var response = new ChatEntry("Assistant", string.Join("\n", Enumerable.Range(1, 80).Select(i => $"Response line {i}")));
+                vm.Messages.Add(response);
+                var window = new MainWindow(vm);
+                window.Show();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var scroll = window.FindControl<ScrollViewer>("ChatScrollViewer")!;
+                scroll.ScrollToEnd();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var card = window.GetVisualDescendants().OfType<Border>().Single(b => ReferenceEquals(b.DataContext, response) && b.Classes.Contains("chat-message"));
+                var text = card.GetVisualDescendants().OfType<SelectableTextBlock>().Single();
+                var bottom = text.TranslatePoint(new Point(0, text.Bounds.Height), scroll)!.Value.Y;
+                Assert.True(bottom <= scroll.Bounds.Height + 0.5,
+                    $"Response bottom {bottom}, scroll height {scroll.Bounds.Height}, offset {scroll.Offset.Y}, extent {scroll.Extent.Height}, viewport {scroll.Viewport.Height}.");
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AssistantResponsesUseReadableDarkGreenInBothThemes()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-response-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, secretStore: new FakeSecretStore());
+                var response = vm.Messages[0];
+                var user = new ChatEntry("You", "Hello");
+                vm.Messages.Add(user);
+                var window = new MainWindow(vm);
+                window.Show();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var cards = window.GetVisualDescendants().OfType<Border>().Where(b => b.Classes.Contains("chat-message")).ToArray();
+                var responseCard = cards.Single(b => ReferenceEquals(b.DataContext, response));
+                var userCard = cards.Single(b => ReferenceEquals(b.DataContext, user));
+                var responseText = responseCard.GetVisualDescendants().OfType<SelectableTextBlock>().Single();
+                foreach (var theme in new[] { ThemeVariant.Light, ThemeVariant.Dark })
+                {
+                    Application.Current!.RequestedThemeVariant = theme;
+                    Assert.Equal(Color.Parse("#173F2B"), Assert.IsAssignableFrom<ISolidColorBrush>(responseCard.Background).Color);
+                    Assert.Equal(Colors.White, Assert.IsAssignableFrom<ISolidColorBrush>(responseText.Foreground).Color);
+                    Assert.NotEqual(Color.Parse("#173F2B"), (userCard.Background as ISolidColorBrush)?.Color);
+                }
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]

@@ -19,6 +19,20 @@
             </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
     </Window.Resources>
+    <Window.Styles>
+        <Style Selector="Border.chat-message">
+            <Setter Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+        </Style>
+        <Style Selector="Border.chat-message.response">
+            <Setter Property="Background" Value="#173F2B" />
+        </Style>
+        <Style Selector="TextBlock.response-text">
+            <Setter Property="Foreground" Value="#FFFFFF" />
+        </Style>
+        <Style Selector="SelectableTextBlock.response-text">
+            <Setter Property="Foreground" Value="#FFFFFF" />
+        </Style>
+    </Window.Styles>
     <Grid RowDefinitions="64,* ,42">
         <Border Grid.Row="0" BorderThickness="0,0,0,1"
                 BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
@@ -53,8 +67,8 @@
         </Border>
 
         <Grid Grid.Row="1" RowDefinitions="*,Auto">
-            <ScrollViewer x:Name="ChatScrollViewer" Grid.Row="0" Padding="24,18">
-                <ItemsControl ItemsSource="{Binding Messages}">
+            <ScrollViewer x:Name="ChatScrollViewer" Grid.Row="0">
+                <ItemsControl ItemsSource="{Binding Messages}" Margin="24,18">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
                             <Border MaxWidth="720"
@@ -62,16 +76,19 @@
                                     Padding="14,10"
                                     CornerRadius="12"
                                     HorizontalAlignment="Stretch"
-                                    Background="{DynamicResource ControlFillColorSecondaryBrush}">
+                                    Classes="chat-message"
+                                    Classes.response="{Binding CanSpeak}">
                                 <StackPanel>
                                     <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,4">
-                                        <TextBlock Text="{Binding Role}" FontSize="11" Opacity="0.65" />
+                                        <TextBlock Text="{Binding Role}" FontSize="11" Opacity="0.65"
+                                                   Classes.response-text="{Binding CanSpeak}" />
                                         <Button Grid.Column="1" Content="{Binding SpeakLabel}"
                                                 IsVisible="{Binding CanSpeak}" Tag="{Binding}"
                                                 Click="ToggleSpeech" Padding="6,1" />
                                     </Grid>
                                     <SelectableTextBlock Text="{Binding Content}"
-                                                         TextWrapping="Wrap" />
+                                                         TextWrapping="Wrap"
+                                                         Classes.response-text="{Binding CanSpeak}" />
                                 </StackPanel>
                             </Border>
                         </DataTemplate>
@@ -176,6 +193,13 @@
                                 <x:String>Strict</x:String>
                                 <x:String>Workspace-Auto</x:String>
                             </ComboBox>
+                            <TextBlock Text="GPU to monitor" />
+                            <ComboBox x:Name="GpuCombo" HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding GpuChoices}"
+                                      SelectedItem="{Binding SelectedGpu, Mode=TwoWay}" />
+                            <TextBlock Text="{Binding GpuSelectionStatus}" TextWrapping="Wrap" />
+                            <TextBlock Text="Telemetry only; inference GPU is configured in the model backend." TextWrapping="Wrap" />
+                            <Button x:Name="RefreshGpusButton" Content="Refresh GPUs" HorizontalAlignment="Left" Margin="0,0,0,8" />
                             <CheckBox Content="Auto-Speak assistant replies" IsChecked="{Binding AutoSpeak, Mode=TwoWay}" Margin="0,0,0,8" />
                             <TextBlock Text="Piper voice (Linux)" TextWrapping="Wrap" />
                             <ComboBox x:Name="PiperVoiceCombo" HorizontalAlignment="Stretch"
@@ -207,7 +231,7 @@
             <Grid ColumnDefinitions="Auto,Auto,*,Auto" Margin="16,8">
                 <TextBlock Grid.Column="0" Text="{Binding LastElapsed}" />
                 <TextBlock Grid.Column="1" Text="{Binding TokenRate}" Margin="16,0,0,0" />
-                <TextBlock Grid.Column="2" HorizontalAlignment="Center">
+                <TextBlock Grid.Column="2" HorizontalAlignment="Center" ToolTip.Tip="{Binding GpuTooltip}">
                     <Run Text="{Binding CpuText}" />
                     <Run Text=" · " />
                     <Run Text="{Binding CpuTemperature}" />

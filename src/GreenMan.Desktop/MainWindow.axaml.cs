@@ -63,6 +63,7 @@ public partial class MainWindow : Window
         var microphoneButton = this.FindControl<Button>("MicrophoneButton");
         var browsePiperVoiceButton = this.FindControl<Button>("BrowsePiperVoiceButton");
         var refreshPiperVoicesButton = this.FindControl<Button>("RefreshPiperVoicesButton");
+        var refreshGpusButton = this.FindControl<Button>("RefreshGpusButton");
 
         if (workspaceButton is not null)
             workspaceButton.Click += async (_, _) => await SelectWorkspaceAsync();
@@ -74,6 +75,8 @@ public partial class MainWindow : Window
             browsePiperVoiceButton.Click += async (_, _) => await SelectPiperVoiceAsync();
         if (refreshPiperVoicesButton is not null)
             refreshPiperVoicesButton.Click += (_, _) => _viewModel.RefreshPiperVoices();
+        if (refreshGpusButton is not null)
+            refreshGpusButton.Click += async (_, _) => await _viewModel.RefreshGpuChoicesAsync();
 
         if (promptInput is not null)
         {
@@ -134,6 +137,7 @@ public partial class MainWindow : Window
             settingsButton.Click += (_, _) =>
             {
                 if (!settingsPanel.IsVisible) _viewModel.RefreshPiperVoices();
+                if (!settingsPanel.IsVisible) _ = _viewModel.RefreshGpuChoicesAsync();
                 settingsPanel.IsVisible = !settingsPanel.IsVisible;
             };
         }

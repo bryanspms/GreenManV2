@@ -67,11 +67,17 @@ public sealed class UiSettings
     public string PiperModelPath { get; set; } = "";
     public string WhisperModelPath { get; set; } = "";
     public string WhisperExecutable { get; set; } = "whisper-cli";
+    public string? SelectedGpuId { get; set; }
 }
 
 public sealed record PiperVoice(string Label, string Path)
 {
     public override string ToString() => Label;
+}
+
+public sealed record GpuChoice(string? Id, string Name, bool IsUnavailable = false)
+{
+    public override string ToString() => Name;
 }
 
 public sealed class UiSettingsStore
@@ -154,6 +160,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _cpuTemperature = "--";
     private string _gpuText = "GPU: --";
     private string _gpuTemperature = "--";
+    private string _gpuTooltip = "GPU telemetry unavailable.";
+    private string _gpuSelectionStatus = "";
+    private GpuChoice? _selectedGpu;
+    private bool _refreshingGpuChoices;
+    private int _gpuSelectionVersion;
+    private int _gpuListVersion;
+    private bool _telemetryRefreshing;
+    private bool _telemetryRefreshPending;
     private OpenAICompatibleProvider? _cloudProvider;
     private bool _autoSpeak;
     private string _piperModelPath = "";
@@ -171,7 +185,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
         IScreenCapture? screenCapture = null, ITextToSpeechService? speech = null, IAudioRecorder? audioRecorder = null,
-        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null)
+        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null, ISystemTelemetry? telemetry = null)
     {
         _router = router ?? new ProviderRouter();
         _settingsStore = settingsStore ?? new UiSettingsStore();
@@ -189,11 +203,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 ? new WindowsSecretStore()
                 : throw new PlatformNotSupportedException("GreenMan supports Linux and Windows."));
 
-        _telemetry = OperatingSystem.IsLinux()
+        _telemetry = telemetry ?? (OperatingSystem.IsLinux()
             ? new LinuxSystemTelemetry()
             : OperatingSystem.IsWindows()
                 ? new WindowsSystemTelemetry()
-                : throw new PlatformNotSupportedException("System telemetry supports Linux and Windows.");
+                : throw new PlatformNotSupportedException("System telemetry supports Linux and Windows."));
+        _telemetry.SelectedGpuId = _settings.SelectedGpuId;
         _screenCapture = screenCapture ?? (OperatingSystem.IsLinux()
             ? new PortalScreenCapture()
             : new WindowsScreenCapture());
@@ -218,6 +233,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (startBackground)
         {
             _ = InitializeAsync();
+            _ = RefreshGpuChoicesAsync();
             _ = RefreshTelemetryAsync();
             _telemetryTimer.Start();
         }
@@ -229,6 +245,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ObservableCollection<ChatEntry> Messages { get; }
     public ObservableCollection<DocumentReadResult> Attachments { get; } = [];
     public ObservableCollection<PiperVoice> PiperVoices { get; } = [];
+    public ObservableCollection<GpuChoice> GpuChoices { get; } = [];
     public string WorkspaceLabel => string.IsNullOrEmpty(_settings.WorkspacePath)
         ? "Choose workspace" : _settings.WorkspacePath;
 
@@ -498,6 +515,59 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         get => _gpuTemperature;
         private set => SetField(ref _gpuTemperature, value);
+    }
+
+    public string GpuTooltip { get => _gpuTooltip; private set => SetField(ref _gpuTooltip, value); }
+    public string GpuSelectionStatus { get => _gpuSelectionStatus; private set => SetField(ref _gpuSelectionStatus, value); }
+    public GpuChoice? SelectedGpu
+    {
+        get => _selectedGpu;
+        set
+        {
+            if (_refreshingGpuChoices || value is null || !SetField(ref _selectedGpu, value)) return;
+            _telemetry.SelectedGpuId = value.Id;
+            _gpuSelectionVersion++;
+            GpuSelectionStatus = value.IsUnavailable
+                ? "The selected GPU is unavailable; no other GPU will be substituted."
+                : GpuChoices.Any(choice => choice.Id is not null && !choice.IsUnavailable) ? "" : "No supported GPUs detected.";
+            GpuText = "GPU: --";
+            GpuTemperature = "--";
+            GpuTooltip = "Updating GPU telemetry...";
+            _ = RefreshTelemetryAsync();
+        }
+    }
+
+    public async Task RefreshGpuChoicesAsync()
+    {
+        var version = ++_gpuListVersion;
+        try
+        {
+            var devices = await _telemetry.ListGpusAsync();
+            if (version != _gpuListVersion) return;
+            var selectedId = _telemetry.SelectedGpuId;
+            _refreshingGpuChoices = true;
+            try
+            {
+                GpuChoices.Clear();
+                GpuChoices.Add(new GpuChoice(null, "Automatic"));
+                foreach (var device in devices)
+                    GpuChoices.Add(new GpuChoice(device.Id, device.Name));
+                if (selectedId is not null && !GpuChoices.Any(choice => choice.Id == selectedId))
+                    GpuChoices.Add(new GpuChoice(selectedId, $"Unavailable: {selectedId}", IsUnavailable: true));
+                _selectedGpu = GpuChoices.First(choice => choice.Id == selectedId);
+            }
+            finally { _refreshingGpuChoices = false; }
+            OnPropertyChanged(nameof(SelectedGpu));
+            GpuSelectionStatus = selectedId is not null && devices.All(device => device.Id != selectedId)
+                ? "The selected GPU is unavailable; no other GPU will be substituted."
+                : devices.Count == 0 ? "No supported GPUs detected." : "";
+            _gpuSelectionVersion++;
+            await RefreshTelemetryAsync();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
+        {
+            if (version == _gpuListVersion) GpuSelectionStatus = $"Could not list GPUs: {ex.Message}";
+        }
     }
 
     public async Task InitializeAsync()
@@ -904,6 +974,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _settings.PiperModelPath = PiperModelPath.Trim();
         _settings.WhisperModelPath = WhisperModelPath.Trim();
         _settings.WhisperExecutable = WhisperExecutable.Trim();
+        _settings.SelectedGpuId = _telemetry.SelectedGpuId;
         _settingsStore.Save(_settings);
 
         await _secretStore.SetSecretAsync("cloud-api-key", ApiKey);
@@ -920,9 +991,30 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private async Task RefreshTelemetryAsync()
     {
+        if (_telemetryRefreshing)
+        {
+            _telemetryRefreshPending = true;
+            return;
+        }
+        _telemetryRefreshing = true;
+        try
+        {
+            do
+            {
+                _telemetryRefreshPending = false;
+                await RefreshTelemetryOnceAsync();
+            } while (_telemetryRefreshPending);
+        }
+        finally { _telemetryRefreshing = false; }
+    }
+
+    private async Task RefreshTelemetryOnceAsync()
+    {
+        var version = _gpuSelectionVersion;
         try
         {
             var snapshot = await _telemetry.GetSnapshotAsync();
+            if (version != _gpuSelectionVersion) return;
             CpuText = $"CPU: {snapshot.CpuUsagePercent:F0}%";
             CpuTemperature = snapshot.CpuTemperatureC.HasValue
                 ? $"{snapshot.CpuTemperatureC:F0}°C"
@@ -933,11 +1025,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
             GpuTemperature = snapshot.GpuTemperatureC.HasValue
                 ? $"{snapshot.GpuTemperatureC:F0}°C"
                 : "--";
+            GpuTooltip = snapshot.ActiveGpuName is null ? "Selected GPU is unavailable." :
+                snapshot.GpuUsagePercent is null && snapshot.GpuTemperatureC is null
+                    ? $"Monitoring: {snapshot.ActiveGpuName} (metrics unavailable)"
+                    : $"Monitoring: {snapshot.ActiveGpuName}";
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
         {
+            if (version != _gpuSelectionVersion) return;
             CpuText = "CPU: --";
+            CpuTemperature = "--";
             GpuText = "GPU: --";
+            GpuTemperature = "--";
+            GpuTooltip = $"Telemetry unavailable: {ex.Message}";
         }
     }
 
