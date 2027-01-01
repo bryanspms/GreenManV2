@@ -123,6 +123,9 @@
                                 Classes.recording="{Binding IsRecording}"
                                 IsEnabled="{Binding CanUseMicrophone}" Margin="12,0,0,0"
                                 ToolTip.Tip="Record locally, then transcribe into the prompt" />
+                        <Button x:Name="VideoButton" Content="Video" Margin="8,0,0,0"
+                                Classes.recording="{Binding IsVideoActive}"
+                                ToolTip.Tip="Turn on the camera and talk hands-free; click again to turn it off" />
                         <Button x:Name="AvatarButton" Content="Avatar" Margin="12,0,0,0"
                                 ToolTip.Tip="Show the avatar window" />
                     </StackPanel>
@@ -239,6 +242,18 @@
                             <TextBlock Text="{Binding GpuSelectionStatus}" TextWrapping="Wrap" />
                             <TextBlock Text="Telemetry only; inference GPU is configured in the model backend." TextWrapping="Wrap" />
                             <Button x:Name="RefreshGpusButton" Content="Refresh GPUs" HorizontalAlignment="Left" Margin="0,0,0,8" />
+                            <TextBlock Text="Microphone" />
+                            <ComboBox x:Name="MicrophoneCombo" HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding Microphones.Choices}"
+                                      SelectedItem="{Binding Microphones.Selected, Mode=TwoWay}" />
+                            <TextBlock Text="{Binding Microphones.Status}" TextWrapping="Wrap" />
+                            <TextBlock Text="Video camera" />
+                            <ComboBox x:Name="CameraCombo" HorizontalAlignment="Stretch"
+                                      ItemsSource="{Binding Cameras.Choices}"
+                                      SelectedItem="{Binding Cameras.Selected, Mode=TwoWay}" />
+                            <TextBlock Text="{Binding Cameras.Status}" TextWrapping="Wrap" />
+                            <TextBlock Text="The camera is used only while Video is on; a change applies the next time you turn it on." TextWrapping="Wrap" />
+                            <Button x:Name="RefreshMediaDevicesButton" Content="Refresh devices" HorizontalAlignment="Left" Margin="0,0,0,8" />
                             <TextBlock Text="Avatar idle delay (seconds)" />
                             <NumericUpDown x:Name="AvatarIdleDelayInput" Minimum="1" Maximum="3600"
                                            Increment="1" Value="{Binding AvatarIdleDelaySeconds, Mode=TwoWay}" />

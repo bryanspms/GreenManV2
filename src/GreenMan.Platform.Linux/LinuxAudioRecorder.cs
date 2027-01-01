@@ -1,16 +1,66 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using GreenMan.Core.Audio;
 using GreenMan.Core.Interfaces;
 
 namespace GreenMan.Platform.Linux;
 
-public sealed class LinuxAudioRecorder(string executableName = "arecord") : IAudioRecorder
+public sealed class LinuxAudioRecorder(string executableName = "arecord", string pipeWireDumpName = "pw-dump") : IAudioRecorder
 {
     private const int MaxBytes = 16000 * 2 * 60;
+    private const string AlsaPrefix = "plughw:";
 
-    public async Task RecordAsync(string outputPath, CancellationToken stopToken)
+    public string? SelectedDeviceId { get; set; }
+
+    // PipeWire sources are preferred because raw ALSA devices can be held by the sound server.
+    public async Task<IReadOnlyList<MediaDeviceInfo>> ListDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        var dump = AudioProcess.FindExecutable(pipeWireDumpName);
+        if (dump is not null)
+        {
+            try
+            {
+                var sources = ParsePipeWireSources(await ProcessOutput.ReadAsync(dump, [], cancellationToken).ConfigureAwait(false));
+                if (sources.Count > 0) return sources;
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or TimeoutException) { }
+        }
+        var executable = AudioProcess.FindExecutable(executableName)
+            ?? throw new InvalidOperationException("Install arecord (alsa-utils) to record microphone audio.");
+        return ParseAlsaDevices(await ProcessOutput.ReadAsync(executable, ["-l"], cancellationToken).ConfigureAwait(false));
+    }
+
+    private static List<MediaDeviceInfo> ParsePipeWireSources(string json)
+    {
+        var devices = new List<MediaDeviceInfo>();
+        using var document = JsonDocument.Parse(json);
+        foreach (var item in document.RootElement.EnumerateArray())
+        {
+            if (!item.TryGetProperty("info", out var info) || info.ValueKind != JsonValueKind.Object ||
+                !info.TryGetProperty("props", out var props) || props.ValueKind != JsonValueKind.Object) continue;
+            var mediaClass = Property(props, "media.class");
+            var name = Property(props, "node.name");
+            if (name is null || mediaClass is null ||
+                !(mediaClass.StartsWith("Audio/Source", StringComparison.Ordinal) || mediaClass == "Audio/Duplex")) continue;
+            devices.Add(new MediaDeviceInfo(name, Property(props, "node.description") ?? name));
+        }
+        return devices;
+
+        static string? Property(JsonElement props, string key) =>
+            props.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
+
+    private static List<MediaDeviceInfo> ParseAlsaDevices(string listing) =>
+        Regex.Matches(listing, @"^card \d+: (\S+) \[(.*?)\], device (\d+): .*?\[(.*?)\]", RegexOptions.Multiline)
+            .Select(match => new MediaDeviceInfo(
+                $"{AlsaPrefix}CARD={match.Groups[1].Value},DEV={match.Groups[3].Value}",
+                $"{match.Groups[2].Value} ({match.Groups[4].Value})"))
+            .ToList();
+
+    public async Task RecordAsync(string outputPath, CancellationToken stopToken, Action<ReadOnlyMemory<byte>>? onAudio = null)
     {
         stopToken.ThrowIfCancellationRequested();
         var executable = AudioProcess.FindExecutable(executableName)
@@ -22,6 +72,21 @@ public sealed class LinuxAudioRecorder(string executableName = "arecord") : IAud
         };
         foreach (var argument in new[] { "-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", "16000", "-d", "60" })
             startInfo.ArgumentList.Add(argument);
+        if (SelectedDeviceId is { } deviceId)
+        {
+            // PipeWire silently substitutes the default source for a missing one, so check first.
+            var devices = await ListDevicesAsync(stopToken).ConfigureAwait(false);
+            if (devices.All(device => device.Id != deviceId))
+                throw new IOException("The selected microphone is unavailable. Reconnect it or choose another in Settings.");
+            startInfo.ArgumentList.Add("-D");
+            if (deviceId.StartsWith(AlsaPrefix, StringComparison.Ordinal))
+                startInfo.ArgumentList.Add(deviceId);
+            else
+            {
+                startInfo.ArgumentList.Add($"pipewire:NODE=\"{deviceId}\"");
+                startInfo.Environment["PIPEWIRE_PROPS"] = "{ node.dont-fallback = true node.dont-reconnect = true }";
+            }
+        }
         await using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 8192, FileOptions.Asynchronous);
         using var writer = new BinaryWriter(output, Encoding.ASCII, leaveOpen: true);
         WriteHeader(writer, 0);
@@ -29,7 +94,7 @@ public sealed class LinuxAudioRecorder(string executableName = "arecord") : IAud
         try { if (!process.Start()) throw new IOException("Could not start arecord."); }
         catch (Win32Exception ex) { throw new IOException($"Could not start arecord: {ex.Message}", ex); }
         var stderr = AudioProcess.ReadBoundedAsync(process.StandardError);
-        var copy = CopyAudioAsync(process.StandardOutput.BaseStream, output);
+        var copy = CopyAudioAsync(process.StandardOutput.BaseStream, output, onAudio);
         var exited = process.WaitForExitAsync();
         var stop = Task.Delay(Timeout.InfiniteTimeSpan, stopToken);
         var timeout = Task.Delay(TimeSpan.FromSeconds(65));
@@ -66,7 +131,7 @@ public sealed class LinuxAudioRecorder(string executableName = "arecord") : IAud
         }
     }
 
-    private static async Task<int> CopyAudioAsync(Stream input, Stream output)
+    private static async Task<int> CopyAudioAsync(Stream input, Stream output, Action<ReadOnlyMemory<byte>>? onAudio)
     {
         var buffer = new byte[8192];
         var total = 0;
@@ -76,6 +141,7 @@ public sealed class LinuxAudioRecorder(string executableName = "arecord") : IAud
             if (total + count > MaxBytes) throw new InvalidDataException("Recording exceeds the 60-second limit.");
             await output.WriteAsync(buffer.AsMemory(0, count)).ConfigureAwait(false);
             total += count;
+            onAudio?.Invoke(buffer.AsMemory(0, count));
         }
         return total;
     }

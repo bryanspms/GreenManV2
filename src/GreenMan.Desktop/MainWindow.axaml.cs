@@ -17,6 +17,7 @@ public partial class MainWindow : Window
     private readonly MainViewModel _viewModel;
     private bool _isDark;
     private AvatarWindow? _avatarWindow;
+    private CameraPreviewWindow? _cameraWindow;
 
     public MainWindow() : this(new MainViewModel())
     {
@@ -31,11 +32,38 @@ public partial class MainWindow : Window
         _isDark = _viewModel.ThemeVariant.Equals("Dark", StringComparison.OrdinalIgnoreCase);
         ApplyTheme();
         WireUi();
+        _viewModel.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.IsVideoActive)) SyncCameraWindow();
+        };
         Closed += (_, _) =>
         {
             _avatarWindow?.Close();
+            _viewModel.SetVideoState(false);
             _viewModel.StopAudio();
         };
+    }
+
+    private void SyncCameraWindow()
+    {
+        if (!_viewModel.IsVideoActive)
+        {
+            var open = _cameraWindow;
+            _cameraWindow = null;
+            open?.Close();
+            return;
+        }
+        if (_cameraWindow is not null) return;
+        var window = new CameraPreviewWindow(_viewModel);
+        // The user closing the preview turns video off.
+        window.Closed += (_, _) =>
+        {
+            if (!ReferenceEquals(_cameraWindow, window)) return;
+            _cameraWindow = null;
+            _viewModel.SetVideoState(false);
+        };
+        _cameraWindow = window;
+        window.Show();
     }
 
     private void InitializeComponent()
@@ -69,9 +97,11 @@ public partial class MainWindow : Window
         var workspaceButton = this.FindControl<Button>("WorkspaceButton");
         var attachButton = this.FindControl<Button>("AttachButton");
         var microphoneButton = this.FindControl<Button>("MicrophoneButton");
+        var videoButton = this.FindControl<Button>("VideoButton");
         var browsePiperVoiceButton = this.FindControl<Button>("BrowsePiperVoiceButton");
         var refreshPiperVoicesButton = this.FindControl<Button>("RefreshPiperVoicesButton");
         var refreshGpusButton = this.FindControl<Button>("RefreshGpusButton");
+        var refreshMediaDevicesButton = this.FindControl<Button>("RefreshMediaDevicesButton");
         var avatarButton = this.FindControl<Button>("AvatarButton");
         var clearHistoryButton = this.FindControl<Button>("ClearHistoryButton");
         var confirmClearHistoryButton = this.FindControl<Button>("ConfirmClearHistoryButton");
@@ -95,12 +125,16 @@ public partial class MainWindow : Window
             attachButton.Click += async (_, _) => await SelectFilesAsync();
         if (microphoneButton is not null)
             microphoneButton.Click += async (_, _) => await _viewModel.ToggleMicrophoneAsync();
+        if (videoButton is not null)
+            videoButton.Click += (_, _) => _viewModel.ToggleVideo();
         if (browsePiperVoiceButton is not null)
             browsePiperVoiceButton.Click += async (_, _) => await SelectPiperVoiceAsync();
         if (refreshPiperVoicesButton is not null)
             refreshPiperVoicesButton.Click += (_, _) => _viewModel.RefreshPiperVoices();
         if (refreshGpusButton is not null)
             refreshGpusButton.Click += async (_, _) => await _viewModel.RefreshGpuChoicesAsync();
+        if (refreshMediaDevicesButton is not null)
+            refreshMediaDevicesButton.Click += async (_, _) => await _viewModel.RefreshMediaDevicesAsync();
         if (avatarButton is not null)
             avatarButton.Click += (_, _) => ShowAvatar();
 
@@ -175,6 +209,7 @@ public partial class MainWindow : Window
             {
                 if (!settingsPanel.IsVisible) _viewModel.RefreshPiperVoices();
                 if (!settingsPanel.IsVisible) _ = _viewModel.RefreshGpuChoicesAsync();
+                if (!settingsPanel.IsVisible) _ = _viewModel.RefreshMediaDevicesAsync();
                 settingsPanel.IsVisible = !settingsPanel.IsVisible;
             };
         }
@@ -253,9 +288,12 @@ public partial class MainWindow : Window
             new Binding(nameof(MainViewModel.IsWaitingForModelOutput)) { Source = _viewModel });
         var ponderingBinding = renderer.Bind(HologramAvatarControl.IsPonderingProperty,
             new Binding(nameof(MainViewModel.IsPondering)) { Source = _viewModel });
+        var cameraBinding = renderer.Bind(HologramAvatarControl.IsCameraActiveProperty,
+            new Binding(nameof(MainViewModel.IsVideoActive)) { Source = _viewModel });
         var window = new AvatarWindow(renderer, _viewModel);
         window.Closed += (_, _) =>
         {
+            cameraBinding.Dispose();
             stateBinding.Dispose();
             lipBinding.Dispose();
             idleBinding.Dispose();
@@ -274,6 +312,7 @@ public partial class MainWindow : Window
             stateBinding.Dispose();
             lipBinding.Dispose();
             idleBinding.Dispose();
+            cameraBinding.Dispose();
             _viewModel.ReportAttachmentError($"Could not open avatar window: {ex.Message}");
         }
     }

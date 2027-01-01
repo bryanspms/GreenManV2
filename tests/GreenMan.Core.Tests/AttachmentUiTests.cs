@@ -188,10 +188,21 @@ public sealed class AttachmentUiTests
     {
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? Path { get; private set; }
-        public async Task RecordAsync(string outputPath, CancellationToken stopToken)
+        public string? SelectedDeviceId { get; set; }
+        public List<MediaDeviceInfo> Devices { get; } = [new("usb-mic", "USB Mic")];
+        public Task<IReadOnlyList<MediaDeviceInfo>> ListDevicesAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaDeviceInfo>>(Devices.ToArray());
+        /// <summary>Audio delivered to the next recording only.</summary>
+        public byte[]? Audio { get; set; }
+        public async Task RecordAsync(string outputPath, CancellationToken stopToken, Action<ReadOnlyMemory<byte>>? onAudio = null)
         {
             Path = outputPath;
             Started.TrySetResult();
+            if (Audio is { } audio)
+            {
+                Audio = null;
+                onAudio?.Invoke(audio);
+            }
             try { await Task.Delay(Timeout.InfiniteTimeSpan, stopToken); }
             catch (OperationCanceledException) when (stopToken.IsCancellationRequested) { }
             await File.WriteAllBytesAsync(outputPath, [1, 2]);
@@ -207,6 +218,163 @@ public sealed class AttachmentUiTests
             Started.TrySetResult();
             if (waitForCancellation) await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return "recognized speech";
+        }
+    }
+
+    private sealed class FakeCameras : ICameraCatalog
+    {
+        public Task<IReadOnlyList<MediaDeviceInfo>> ListCamerasAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<MediaDeviceInfo>>([new("cam-1", "Webcam")]);
+    }
+
+    private sealed class FakeCameraSession : GreenMan.Core.Video.CameraSession
+    {
+        public bool Released { get; private set; }
+        public FakeCameraSession() => Publish([0xFF, 0xD8, 0xFF, 0xD9]);
+        public void Unplug() => Fail("unplugged");
+        protected override void Release() => Released = true;
+    }
+
+    private sealed class FakeCamera : ICameraCapture
+    {
+        public List<FakeCameraSession> Sessions { get; } = [];
+        public string? Error { get; set; }
+        public Task<ICameraSession> StartAsync(string? deviceId, CancellationToken cancellationToken = default)
+        {
+            if (Error is not null) return Task.FromException<ICameraSession>(new IOException(Error));
+            Sessions.Add(new FakeCameraSession());
+            return Task.FromResult<ICameraSession>(Sessions[^1]);
+        }
+    }
+
+    [Fact]
+    public async Task VideoStateDrivesCameraHandsFreeVoiceAndSnapshots()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-video-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                async Task WaitFor(Func<bool> condition)
+                {
+                    for (var i = 0; i < 500 && !condition(); i++) await Task.Delay(10);
+                    Assert.True(condition());
+                }
+
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var camera = new FakeCamera();
+                var recorder = new FakeRecorder();
+                var speech = new byte[32000 * 3]; // One second of sound, then two of silence.
+                for (var i = 0; i < 32000; i += 2) speech[i + 1] = (byte)(i % 4 == 0 ? 0x20 : 0xE0);
+                recorder.Audio = speech;
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router: router,
+                    audioRecorder: recorder, speechToText: new FakeTranscriber(), secretStore: new FakeSecretStore(),
+                    speech: new FakeSpeech(), cameraCapture: camera)
+                { SelectedModel = "local:test", AutoSpeak = false };
+                var window = new MainWindow(vm);
+                window.Show();
+                CameraPreviewWindow? Preview() => (CameraPreviewWindow?)typeof(MainWindow)
+                    .GetField("_cameraWindow", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                    .GetValue(window);
+
+                var video = window.FindControl<Button>("VideoButton")!;
+                video.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.True(vm.IsVideoActive);
+                Assert.Contains("recording", video.Classes);
+                Assert.NotNull(Preview());
+
+                // The spoken sentence is sent with a picture once the speaker pauses, then listening resumes.
+                await WaitFor(() => provider.Requests.Count == 1 && vm.IsRecording);
+                var spoken = provider.Requests[0].Messages[^1];
+                Assert.Equal("recognized speech", spoken.Content);
+                Assert.Equal("image/jpeg", Assert.Single(spoken.Images!).MediaType);
+                Assert.True(vm.CanSend);
+
+                // Typing still works while listening, and earlier pictures are not sent again.
+                vm.Prompt = "typed";
+                await vm.SendPromptAsync();
+                Assert.Single(provider.Requests[1].Messages, message => message.Images is not null);
+
+                Preview()!.Close();
+                Assert.False(vm.IsVideoActive);
+                Assert.True(camera.Sessions[0].Released);
+                Assert.DoesNotContain("recording", video.Classes);
+                await WaitFor(() => !vm.IsRecording);
+                Assert.Equal("Mic", vm.MicrophoneLabel);
+
+                vm.Prompt = "What am I holding?";
+                await vm.SendPromptAsync();
+                Assert.True(vm.IsVideoActive);
+                Assert.NotNull(provider.Requests[^1].Messages[^1].Images);
+                Assert.False(vm.IsRecording);
+
+                camera.Sessions[1].Unplug();
+                await WaitFor(() => !vm.IsVideoActive);
+                Assert.Null(Preview());
+                Assert.Contains(vm.Messages, message => message.Content.Contains("unplugged"));
+
+                camera.Error = "The selected camera is unavailable.";
+                var sent = provider.Requests.Count;
+                vm.Prompt = "What do you see?";
+                await vm.SendPromptAsync();
+                Assert.Equal(sent, provider.Requests.Count);
+                Assert.Equal("What do you see?", vm.Prompt);
+                await WaitFor(() => !vm.IsVideoActive);
+                Assert.True(vm.CanSend);
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task MicrophoneAndCameraSelectionsPersistAndMissingDevicesAreKept()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-devices-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var vm = new MainViewModel(store, startBackground: false, audioRecorder: new FakeRecorder(),
+                    secretStore: new FakeSecretStore(), cameras: new FakeCameras());
+                var window = new MainWindow(vm);
+                window.Show();
+                await vm.RefreshMediaDevicesAsync();
+                var microphoneCombo = window.FindControl<ComboBox>("MicrophoneCombo")!;
+                var cameraCombo = window.FindControl<ComboBox>("CameraCombo")!;
+                microphoneCombo.SelectedItem = vm.Microphones.Choices.Single(choice => choice.Id == "usb-mic");
+                cameraCombo.SelectedItem = vm.Cameras.Choices.Single(choice => choice.Id == "cam-1");
+                Assert.True(await vm.SaveSettingsAsync());
+                window.Close();
+
+                var recorder = new FakeRecorder();
+                recorder.Devices.Clear();
+                var restored = new MainViewModel(store, startBackground: false, audioRecorder: recorder,
+                    secretStore: new FakeSecretStore(), cameras: new FakeCameras());
+                Assert.Equal("usb-mic", recorder.SelectedDeviceId);
+                await restored.RefreshMediaDevicesAsync();
+                Assert.True(restored.Microphones.Selected!.IsUnavailable);
+                Assert.Contains("no other microphone", restored.Microphones.Status);
+                Assert.Equal("cam-1", restored.Cameras.Selected!.Id);
+                Assert.Equal("usb-mic", store.Load().SelectedMicrophoneId);
+
+                restored.Microphones.Selected = restored.Microphones.Choices.Single(choice => choice.Id is null);
+                Assert.Null(recorder.SelectedDeviceId);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
         }
     }
 

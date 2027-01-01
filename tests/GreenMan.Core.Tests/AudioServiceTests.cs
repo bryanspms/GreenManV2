@@ -1,5 +1,6 @@
 using System.Text;
 using GreenMan.Core.Audio;
+using GreenMan.Core.Interfaces;
 using GreenMan.Platform.Linux;
 using Xunit;
 
@@ -124,6 +125,73 @@ public class AudioServiceTests
         Assert.Equal(16000, BitConverter.ToInt32(bytes, 24));
         Assert.Equal(16, BitConverter.ToInt16(bytes, 34));
         Assert.Equal(6, BitConverter.ToInt32(bytes, 40));
+    }
+
+    [Fact]
+    public async Task LinuxRecorderTargetsSelectedMicrophoneAndNeverSubstitutes()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var temp = new TestDirectory();
+        var arguments = temp.File("arguments");
+        var executable = temp.Script("arecord", $"""
+            #!/bin/sh
+            printf '%s\n' "$@" > '{arguments}'
+            printf '\001\000'
+            """);
+        var dump = temp.Script("pw-dump", """
+            #!/bin/sh
+            cat <<'EOF'
+            [{"info":{"props":{"media.class":"Audio/Sink","node.name":"speaker"}}},
+             {"info":{"props":{"media.class":"Audio/Source","node.name":"usb-mic","node.description":"USB Mic"}}}]
+            EOF
+            """);
+        var recorder = new LinuxAudioRecorder(executable, dump);
+        Assert.Equal([new MediaDeviceInfo("usb-mic", "USB Mic")], await recorder.ListDevicesAsync());
+
+        recorder.SelectedDeviceId = "usb-mic";
+        await recorder.RecordAsync(temp.File("selected.wav"), default);
+        Assert.Contains("pipewire:NODE=\"usb-mic\"", await File.ReadAllLinesAsync(arguments));
+
+        File.Delete(arguments);
+        recorder.SelectedDeviceId = "unplugged-mic";
+        var error = await Assert.ThrowsAsync<IOException>(() => recorder.RecordAsync(temp.File("missing.wav"), default));
+        Assert.Contains("unavailable", error.Message);
+        Assert.False(File.Exists(arguments));
+    }
+
+    [Fact]
+    public async Task LinuxRecorderListsAlsaMicrophonesWithoutPipeWire()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var temp = new TestDirectory();
+        var executable = temp.Script("arecord", """
+            #!/bin/sh
+            echo '**** List of CAPTURE Hardware Devices ****'
+            echo 'card 1: QuadCast [HyperX QuadCast], device 0: USB Audio [USB Audio]'
+            echo '  Subdevices: 1/1'
+            """);
+        var devices = await new LinuxAudioRecorder(executable, temp.File("no-pw-dump")).ListDevicesAsync();
+        Assert.Equal([new MediaDeviceInfo("plughw:CARD=QuadCast,DEV=0", "HyperX QuadCast (USB Audio)")], devices);
+    }
+
+    [Fact]
+    public async Task LinuxCamerasSkipMetadataNodesAndUseStablePaths()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var temp = new TestDirectory();
+        foreach (var (node, index) in new[] { ("video0", "0"), ("video1", "1") })
+        {
+            Directory.CreateDirectory(temp.File($"sys/{node}"));
+            await File.WriteAllTextAsync(temp.File($"sys/{node}/index"), index + "\n");
+            await File.WriteAllTextAsync(temp.File($"sys/{node}/name"), "Webcam: Web\n");
+        }
+        Directory.CreateDirectory(temp.File("dev/v4l/by-id"));
+        var link = temp.File("dev/v4l/by-id/usb-Webcam-video-index0");
+        File.CreateSymbolicLink(link, "../../video0");
+
+        var cameras = await new LinuxCameraCatalog(temp.File("sys"), temp.File("dev")).ListCamerasAsync();
+
+        Assert.Equal([new MediaDeviceInfo(link, "Webcam")], cameras);
     }
 
     private sealed class TestDirectory : IDisposable

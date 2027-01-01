@@ -139,7 +139,7 @@ public sealed class AssistantOrchestrator(ProviderRouter router, IAssistantToolE
                 history.Add(new ChatMessage("tool", result, ToolCallId: call.Id, ToolName: call.Name));
             }
             if (images.Count > 0)
-                history.Add(new ChatMessage("user", "The approved screen capture is attached for analysis.", Images: images));
+                history.Add(new ChatMessage("user", "The image captured by the tool is attached for analysis.", Images: images));
         }
         throw new InvalidOperationException("The assistant exceeded the maximum number of tool-call turns.");
     }

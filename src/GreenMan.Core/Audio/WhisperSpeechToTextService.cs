@@ -28,7 +28,9 @@ public sealed class WhisperSpeechToTextService(string modelPath, string executab
         if (!info.Exists) throw new IOException("whisper-cli did not produce a transcript.");
         if (info.Length > 256 * 1024) throw new InvalidDataException("Transcript exceeds the 256 KiB limit.");
         var text = (await System.IO.File.ReadAllTextAsync(resultPath, cancellationToken).ConfigureAwait(false)).Trim();
-        if (text.Length == 0) throw new InvalidOperationException("No speech was recognized.");
+        if (text.Length == 0) throw new NoSpeechException();
         return text;
     }
 }
+
+public sealed class NoSpeechException() : InvalidOperationException("No speech was recognized.");
