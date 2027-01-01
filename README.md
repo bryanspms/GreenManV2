@@ -166,6 +166,29 @@ This checks configured tools and files, not whether audio devices work. Linux re
 - Conversation messages and text document excerpts are automatically stored unencrypted in `conversation.jsonl` under the local application data directory and may be sent to cloud providers. Images, tool results, and thinking segments are not saved. On Linux, newly created history files are accessible only to the current user; on Windows, access follows the directory's permissions. Clearing history does not delete the separate action dataset.
 - Settings are stored in the user's local application data directory under `GreenManV2`. API keys use `secret-tool`/libsecret on Linux or DPAPI on Windows. If secure storage is unavailable or fails, keys may fall back to memory and not persist across restarts.
 
+---
+
+## <span style="color: #2f6b3f;">Contributing</span>
+
+Contributions are welcome. Please open a pull request with a clear explanation of the change and its purpose.
+
+---
+
+## <span style="color: #2f6b3f;">Help Me Help You</span>
+
+Green Man is independently built and maintained, and developing it takes time—especially testing desktop integrations and keeping it reliable across Linux setups. Your support helps me continue improving the project, fixing issues, and keeping it free and local-first. If Green Man is useful to you, a contribution is greatly appreciated.
+
+
+<a href="https://www.buymeacoffee.com/bryanspms" target="_blank">
+  <img src= "BuyMeAcoffee-qrCode.png" alt="Buy Me A Coffee" width="180">
+</a>
+&nbsp;&nbsp;
+<a href="https://www.buymeacoffee.com/bryanspms" target="_blank">
+  <img src= "BuyMeAcoffee.gif" alt="Buy Me A Coffee" width="180">
+</a>
+
+---
+
 ## Further documentation
 
 - [Implementation plan](green_man_v2_implementation_plan.md): feature details, platform limitations, and verification.
