@@ -35,6 +35,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
     private readonly DispatcherTimer _timer;
     private readonly Stopwatch _clock = new();
     private AvatarIdleAnimation _idleAnimation = new();
+    private readonly ThinkingExpression _thinking = new(Random.Shared);
     private PlasmaHeadRenderer? _renderer;
     private string? _renderError;
     private TimeSpan _waiting;
@@ -113,6 +114,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
         _funnel += (Clamp(lipSync.MouthFunnel) - _funnel) * blend;
         _energy += (Clamp(lipSync.Energy) - _energy) * blend;
         _gaze += ((IsPondering ? 1 : 0) - _gaze) * blend;
+        _thinking.Update(TimeSpan.FromSeconds(dt), IsPondering);
         RequestNextFrameRendering();
     }
 
@@ -143,7 +145,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
             var height = Math.Max(1, (int)(Bounds.Height * scale));
             var state = State switch { AvatarState.Listening => 1f, AvatarState.Thinking => 2f, AvatarState.Speaking => 3f, _ => 0f };
             _renderer.Render(gl, fb, width, height, (float)_clock.Elapsed.TotalSeconds, state, _jaw, _funnel, _energy,
-                _idleAnimation.Progress, LowQuality, IsWaitingForModelOutput, _gaze);
+                _idleAnimation.Progress, LowQuality, IsWaitingForModelOutput, _gaze, _thinking.Glance, _thinking.Furrow);
         }
         catch (Exception ex)
         {

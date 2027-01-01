@@ -12,7 +12,7 @@ internal sealed class PlasmaHeadRenderer
     private const int Framebuffer = 0x8D40, ColorBufferBit = 0x4000, Triangles = 4;
     private int _program, _buffer, _vao;
     private readonly bool _hasVao;
-    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze;
+    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze, _glance, _furrow;
 
     public PlasmaHeadRenderer(GlInterface gl)
     {
@@ -58,6 +58,8 @@ internal sealed class PlasmaHeadRenderer
             _idle = Uniform(gl, "idle");
             _waitingForOutput = Uniform(gl, "waitingForOutput");
             _gaze = Uniform(gl, "gaze");
+            _glance = Uniform(gl, "glance");
+            _furrow = Uniform(gl, "furrow");
         }
         catch { Dispose(gl); throw; }
         finally { if (vs != 0) gl.DeleteShader(vs); if (fs != 0) gl.DeleteShader(fs); }
@@ -76,7 +78,7 @@ internal sealed class PlasmaHeadRenderer
     private int Uniform(GlInterface gl, string name) => gl.GetUniformLocationString(_program, name);
 
     public void Render(GlInterface gl, int framebuffer, int width, int height, float time, float state,
-        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze)
+        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze, float glance, float furrow)
     {
         gl.BindFramebuffer(Framebuffer, framebuffer);
         gl.Viewport(0, 0, width, height);
@@ -92,6 +94,8 @@ internal sealed class PlasmaHeadRenderer
         gl.Uniform1f(_idle, idle);
         gl.Uniform1f(_waitingForOutput, waitingForOutput ? 1 : 0);
         gl.Uniform1f(_gaze, gaze);
+        gl.Uniform1f(_glance, glance);
+        gl.Uniform1f(_furrow, furrow);
         if (_hasVao) gl.BindVertexArray(_vao);
         gl.BindBuffer(ArrayBuffer, _buffer);
         gl.EnableVertexAttribArray(0);
@@ -107,7 +111,7 @@ internal sealed class PlasmaHeadRenderer
     }
 
     private const string Fragment = @"
-uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze;
+uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze, glance, furrow;
 float ellipsoid(vec3 p, vec3 r) {
     float k0=length(p/r), k1=length(p/(r*r));
     return k0*(k0-1.0)/max(k1,0.0001);
@@ -126,6 +130,12 @@ float blinkAmount() {
     float phase=mod(time+1.2,5.4);
     return smoothstep(4.65,4.76,phase)*(1.0-smoothstep(4.88,5.05,phase));
 }
+// How far a scrunch pulls the brow down: most at the inner ends, none away from the brows.
+float browDrop(vec3 p) {
+    float ax=abs(p.x);
+    return furrow*0.045*(1.0-smoothstep(0.08,0.48,ax))
+           *(1.0-smoothstep(0.08,0.24,abs(p.y-0.37)))*step(0.0,p.z);
+}
 // All features are volumetric: skull, cheeks, brows, nose, jaw, mouth cavity and eyes.
 float face(vec3 p) {
     float ax=abs(p.x);
@@ -133,7 +143,9 @@ float face(vec3 p) {
     float lower=ellipsoid(p-vec3(0,-0.47-jaw*0.16,0.08),vec3(0.51,0.43,0.48));
     head=smin(head,lower,0.18);
     head=smin(head,ellipsoid(vec3(ax-0.39,p.y+0.11,p.z-0.38),vec3(0.21,0.23,0.19)),0.13);
-    head=smin(head,ellipsoid(vec3(ax-0.31,p.y-0.37,p.z-0.43),vec3(0.26,0.105,0.15)),0.09);
+    float knit=furrow*0.045*(1.0-smoothstep(0.08,0.48,ax));
+    head=smin(head,ellipsoid(vec3(ax-0.31+furrow*0.025,p.y-0.37+knit,p.z-0.43-furrow*0.025),
+                             vec3(0.26,0.105,0.15)),0.09);
     head=smin(head,ellipsoid(p-vec3(0,0.10,0.53),vec3(0.115,0.33,0.19)),0.10);
     head=smin(head,ellipsoid(p-vec3(0,-0.12,0.66),vec3(0.17,0.115,0.14)),0.09);
     // Cut sockets and a widening mouth into the front surface.
@@ -163,6 +175,7 @@ float gridLine(float coordinate) {
 float wireGrid(vec3 p, vec3 normal) {
     // Follow the moving jaw and blend the front and side projections across the face.
     p.y+=jaw*0.16*(1.0-smoothstep(-0.55,-0.25,p.y));
+    p.y+=browDrop(p);
     float horizontal=gridLine(p.y);
     float front=max(gridLine(p.x),0.65*gridLine(p.x+p.y));
     float side=max(gridLine(p.z),0.65*gridLine(p.z+p.y));
@@ -222,9 +235,19 @@ void main() {
         float mouthInside=1.0-smoothstep(0.70,1.0,length(vec2(p.x/(0.25-funnel*0.07),
                               (p.y+0.42+jaw*0.065)/(0.022+jaw*0.105))));
         if(p.z>0.0 && p.z<0.50) col*=1.0-0.90*mouthInside;
+        if(p.z>0.0 && material<0.5) {
+            // A scrunch lights a slanted line under each brow and two creases between them.
+            float ax=abs(p.x);
+            float browY=0.375+0.10*(ax-0.08)-0.025*furrow*(1.0-smoothstep(0.08,0.40,ax));
+            float brow=(1.0-smoothstep(0.008,0.026,abs(p.y-browY)))
+                       *smoothstep(0.07,0.11,ax)*(1.0-smoothstep(0.34,0.48,ax));
+            float crease=(1.0-smoothstep(0.006,0.018,abs(ax-0.045-0.15*(p.y-0.34))))
+                         *smoothstep(0.27,0.32,p.y)*(1.0-smoothstep(0.42,0.49,p.y));
+            col+=vec3(0.055,0.50,0.10)*furrow*max(brow,crease);
+        }
         if(material>0.5) {
             // Pupils move up and toward screen left while pondering.
-            vec2 look=gaze*vec2(-0.060,0.018);
+            vec2 look=gaze*vec2(-0.060+0.030*glance,0.018);
             float iris=length(vec2((p.x-sign(p.x)*0.30-look.x)*1.15,p.y-0.22-look.y));
             float pupil=1.0-smoothstep(0.018,0.036,iris);
             float edge=1.0-smoothstep(0.04,0.13,iris);

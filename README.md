@@ -62,7 +62,7 @@ The face reflects listening, thinking, and speaking states. Piper speech on Linu
 
 The pupils glow yellow while waiting for the first model output, including a tool call, and return to normal afterward. This is an approximation of loading: it can also include network delays, queueing, or prompt processing, even when the model is already loaded.
 
-While the assistant is thinking, the avatar's pupils look up and to the left. They return to normal when he starts speaking; with auto-speak off, they return when the answer text appears.
+While the assistant is thinking, the avatar's pupils look up and to the left and dart back and forth at random, and he scrunches his eyebrows now and then. They return to normal when he starts speaking; with auto-speak off, they return when the answer text appears.
 
 While speech plays, the avatar window shows subtitles with the current word highlighted. Windows uses speech-engine word events; Linux estimates word timing and labels it approximate, so highlighting can drift from the audio. Subtitles use the same cleaned text sent to the voice and disappear when playback stops.
 
