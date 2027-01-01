@@ -10,6 +10,7 @@ using GreenMan.Core.Documents;
 using GreenMan.Core.Interfaces;
 using GreenMan.Core.Models;
 using GreenMan.Core.Orchestration;
+using GreenMan.Core.Video;
 using GreenMan.Platform.Linux;
 using GreenMan.Platform.Windows;
 
@@ -69,6 +70,8 @@ public sealed class UiSettings
     public string WhisperModelPath { get; set; } = "";
     public string WhisperExecutable { get; set; } = "whisper-cli";
     public string? SelectedGpuId { get; set; }
+    public string? SelectedMicrophoneId { get; set; }
+    public string? SelectedCameraId { get; set; }
     public int ContextTextBudget { get; set; } = 65536;
     public double VoiceSpeed { get; set; } = SpeechSpeed.Normal;
     public int AvatarIdleDelaySeconds { get; set; } = 60;
@@ -130,7 +133,7 @@ public sealed class UiSettingsStore
     public string MemoryPath => Path.Combine(Path.GetDirectoryName(_path)!, "memories.json");
 }
 
-public sealed class MainViewModel : INotifyPropertyChanged
+public sealed partial class MainViewModel : INotifyPropertyChanged
 {
     internal const string RememberCommand = "/remember";
     internal const string MemoriesCommand = "/memories";
@@ -211,7 +214,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
         IScreenCapture? screenCapture = null, ITextToSpeechService? speech = null, IAudioRecorder? audioRecorder = null,
-        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null, ISystemTelemetry? telemetry = null)
+        ISpeechToTextService? speechToText = null, ISecretStore? secretStore = null, ISystemTelemetry? telemetry = null,
+        ICameraCatalog? cameras = null, ICameraCapture? cameraCapture = null)
     {
         _router = router ?? new ProviderRouter();
         _settingsStore = settingsStore ?? new UiSettingsStore();
@@ -259,6 +263,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _voiceSpeedStatus = "Voice speed is unavailable for this voice.";
         _audioRecorder = audioRecorder ?? (OperatingSystem.IsLinux() ? new LinuxAudioRecorder() : new WindowsAudioRecorder());
         _speechToText = speechToText;
+        _audioRecorder.SelectedDeviceId = _settings.SelectedMicrophoneId;
+        Microphones = new DevicePicker("microphone", "System default", _settings.SelectedMicrophoneId,
+            _audioRecorder.ListDevicesAsync, id => _audioRecorder.SelectedDeviceId = id);
+        cameras ??= OperatingSystem.IsLinux() ? new LinuxCameraCatalog() : new WindowsCameraCatalog();
+        _cameraCapture = cameraCapture ?? (OperatingSystem.IsLinux()
+            ? new LinuxCameraCapture(cameras)
+            : new WindowsCameraCapture(cameras));
+        Cameras = new DevicePicker("camera", "Automatic", _settings.SelectedCameraId, cameras.ListCamerasAsync, _ => { });
 
         if (router is null)
             _router.Register(ProviderKind.Local, _localProvider);
@@ -303,6 +315,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ObservableCollection<DocumentReadResult> Attachments { get; } = [];
     public ObservableCollection<PiperVoice> PiperVoices { get; } = [];
     public ObservableCollection<GpuChoice> GpuChoices { get; } = [];
+    public DevicePicker Microphones { get; }
+    public DevicePicker Cameras { get; }
+    public Task RefreshMediaDevicesAsync() => Task.WhenAll(Microphones.RefreshAsync(), Cameras.RefreshAsync());
     public string WorkspaceLabel => string.IsNullOrEmpty(_settings.WorkspacePath)
         ? "Choose workspace" : _settings.WorkspacePath;
 
@@ -491,7 +506,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsPondering));
     }
 
-    public bool CanSend => !IsSending && !IsRecording && !IsTranscribing;
+    public bool CanSend => !IsSending && !IsTranscribing && !_isCapturing && (!IsRecording || IsListeningHandsFree);
     public bool IsWaitingForModelOutput
     {
         get => _isWaitingForModelOutput;
@@ -654,8 +669,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
     public bool HasAvatarLipSyncStatus => !string.IsNullOrEmpty(AvatarLipSyncStatus);
     public AvatarSubtitle? AvatarSubtitle { get => _avatarSubtitle; private set => SetField(ref _avatarSubtitle, value); }
-    public string MicrophoneLabel => IsRecording ? "Stop mic" : IsTranscribing ? "Cancel transcription" : "Mic";
-    public bool CanUseMicrophone => !IsSending;
+    public string MicrophoneLabel => IsTranscribing ? "Cancel transcription" :
+        IsRecording || IsListeningHandsFree ? "Stop mic" : "Mic";
+    public bool CanUseMicrophone => !IsSending || IsListeningHandsFree;
 
     public bool RecordApprovedActions
     {
@@ -869,18 +885,50 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Messages.Add(new ChatEntry("System", result, includeInHistory: false));
     }
 
-    public async Task SendPromptAsync()
+    public Task SendPromptAsync()
+    {
+        // A typed message takes over from a sentence that is still being recorded.
+        if (IsListeningHandsFree && IsRecording)
+        {
+            _discardUtterance = true;
+            _recordingStop?.Cancel();
+        }
+        return SendAsync(null);
+    }
+
+    /// <param name="voice">A spoken instruction, or null to send the prompt box.</param>
+    private async Task SendAsync(string? voice)
     {
         if (!CanSend) return;
-        if (Prompt.StartsWith('/'))
+        if (voice is null && Prompt.StartsWith('/'))
         {
             HandleMemoryCommand(Prompt);
             return;
         }
-        var prompt = Prompt.Trim();
+        var prompt = (voice ?? Prompt).Trim();
         if (string.IsNullOrEmpty(prompt) && Attachments.Count == 0)
         {
             return;
+        }
+
+        ChatImage? frame = null;
+        if (IsVideoActive || Attachments.Count == 0 && VisualRequest.IsMatch(prompt))
+        {
+            _isCapturing = true;
+            OnPropertyChanged(nameof(CanSend));
+            try { frame = await CaptureCameraFrameAsync(CancellationToken.None); }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or
+                                       UnauthorizedAccessException or NotSupportedException)
+            {
+                Messages.Add(new ChatEntry("System", $"Camera capture failed; message not sent: {ex.Message}", includeInHistory: false));
+                if (voice is not null) Prompt = string.IsNullOrWhiteSpace(Prompt) ? voice : Prompt.TrimEnd() + " " + voice;
+                return;
+            }
+            finally
+            {
+                _isCapturing = false;
+                OnPropertyChanged(nameof(CanSend));
+            }
         }
 
         IReadOnlyList<string> memories;
@@ -895,6 +943,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             JsonSerializer.Serialize(memories);
         var attachments = Attachments.ToArray();
         var message = AttachmentMessageBuilder.Create(prompt, attachments);
+        // The webcam frame goes with this request only, so old frames are not resent on later turns.
+        var request = frame is null ? message : message with { Images = [.. message.Images ?? [], frame] };
         if (ContextTextBudget < 1024 || ContextTextBudget > 4_000_000)
         {
             ContextStatus = "Set the conversation text budget between 1,024 and 4,000,000 bytes in Settings.";
@@ -903,18 +953,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var candidates = Messages
             .Where(m => m.IncludeInHistory && (m.Role == "You" || m.Role == "Assistant"))
             .Select(m => m.Message ?? new ChatMessage(m.Role == "You" ? "user" : "assistant", m.Content))
-            .Append(message).ToArray();
+            .Append(request).ToArray();
         if (!ConversationContext.TrySelect(candidates, ContextTextBudget, out var history, out var omitted))
         {
             ContextStatus = "This prompt and its text attachments exceed the conversation text budget. Increase it in Settings or shorten the input.";
             return;
         }
         ContextStatus = omitted > 0 ? $"Context budget omitted {omitted} older message(s) from this request." : "";
-        var display = prompt + (attachments.Length == 0 ? "" : "\n" + string.Join(", ", attachments.Select(a => a.FileName)));
+        var display = prompt + (attachments.Length == 0 ? "" : "\n" + string.Join(", ", attachments.Select(a => a.FileName))) +
+            (frame is null ? "" : "\n[camera picture]");
         Messages.Add(new ChatEntry("You", display, message));
         SaveConversationMessage(message);
         Attachments.Clear();
-        Prompt = string.Empty;
+        if (voice is null) Prompt = string.Empty;
 
         var selectedModel = SelectedModel;
         if (!_router.TryResolveProvider(selectedModel, out _))
@@ -961,6 +1012,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                         new FileSystemToolExecutor(new SafeLocalFileSystem(), _settings.WorkspacePath,
                             PermissionProfile == "Workspace-Auto" ? GreenMan.Core.Models.PermissionMode.WorkspaceAuto : GreenMan.Core.Models.PermissionMode.Strict),
                         new ScreenCaptureToolExecutor(_screenCapture),
+                        new CameraCaptureToolExecutor(() => IsVideoActive, CaptureCameraFrameAsync),
                         new WindowToolExecutor(OperatingSystem.IsLinux()
                             ? new GnomeDBusWindowManager()
                             : new Win32WindowManager())));
@@ -1105,7 +1157,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public async Task ToggleSpeechAsync(ChatEntry entry)
     {
         if (!entry.CanSpeak) return;
-        if (IsRecording)
+        if (IsListeningHandsFree && IsRecording)
+        {
+            _discardUtterance = true;
+            _recordingStop?.Cancel();
+        }
+        else if (IsRecording)
         {
             Messages.Add(new ChatEntry("System", "Stop the microphone before playing speech.", includeInHistory: false));
             return;
@@ -1210,19 +1267,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public async Task ToggleMicrophoneAsync()
     {
-        if (IsRecording) { _recordingStop?.Cancel(); return; }
         if (IsTranscribing) { _transcriptionCancel?.Cancel(); return; }
+        if (IsListeningHandsFree) { StopListening(); return; }
+        if (IsRecording) { _recordingStop?.Cancel(); return; }
         if (!CanUseMicrophone) return;
         try
         {
-            ISpeechToTextService transcription;
-            if (_speechToText is not null) transcription = _speechToText;
-            else
-            {
-                var whisper = new WhisperSpeechToTextService(WhisperModelPath.Trim(), WhisperExecutable.Trim());
-                whisper.EnsureAvailable();
-                transcription = whisper;
-            }
+            var transcription = CreateTranscription();
             using var temp = new TemporaryAudioDirectory();
             using var recording = new CancellationTokenSource(TimeSpan.FromSeconds(60));
             using var transcriptionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_audioLifetime.Token);
@@ -1317,6 +1368,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _settings.WhisperModelPath = WhisperModelPath.Trim();
         _settings.WhisperExecutable = WhisperExecutable.Trim();
         _settings.SelectedGpuId = _telemetry.SelectedGpuId;
+        _settings.SelectedMicrophoneId = Microphones.SelectedId;
+        _settings.SelectedCameraId = Cameras.SelectedId;
         _settings.ContextTextBudget = ContextTextBudget;
         _settings.AvatarIdleDelaySeconds = AvatarIdleDelaySeconds;
         _settingsStore.Save(_settings);

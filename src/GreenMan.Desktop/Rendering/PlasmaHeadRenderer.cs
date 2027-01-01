@@ -12,7 +12,7 @@ internal sealed class PlasmaHeadRenderer
     private const int Framebuffer = 0x8D40, ColorBufferBit = 0x4000, Triangles = 4;
     private int _program, _buffer, _vao;
     private readonly bool _hasVao;
-    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze, _glance, _furrow;
+    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze, _glance, _furrow, _camera;
 
     public PlasmaHeadRenderer(GlInterface gl)
     {
@@ -60,6 +60,7 @@ internal sealed class PlasmaHeadRenderer
             _gaze = Uniform(gl, "gaze");
             _glance = Uniform(gl, "glance");
             _furrow = Uniform(gl, "furrow");
+            _camera = Uniform(gl, "cameraOn");
         }
         catch { Dispose(gl); throw; }
         finally { if (vs != 0) gl.DeleteShader(vs); if (fs != 0) gl.DeleteShader(fs); }
@@ -78,7 +79,7 @@ internal sealed class PlasmaHeadRenderer
     private int Uniform(GlInterface gl, string name) => gl.GetUniformLocationString(_program, name);
 
     public void Render(GlInterface gl, int framebuffer, int width, int height, float time, float state,
-        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze, float glance, float furrow)
+        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze, float glance, float furrow, bool cameraOn)
     {
         gl.BindFramebuffer(Framebuffer, framebuffer);
         gl.Viewport(0, 0, width, height);
@@ -96,6 +97,7 @@ internal sealed class PlasmaHeadRenderer
         gl.Uniform1f(_gaze, gaze);
         gl.Uniform1f(_glance, glance);
         gl.Uniform1f(_furrow, furrow);
+        gl.Uniform1f(_camera, cameraOn ? 1 : 0);
         if (_hasVao) gl.BindVertexArray(_vao);
         gl.BindBuffer(ArrayBuffer, _buffer);
         gl.EnableVertexAttribArray(0);
@@ -111,7 +113,7 @@ internal sealed class PlasmaHeadRenderer
     }
 
     private const string Fragment = @"
-uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze, glance, furrow;
+uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze, glance, furrow, cameraOn;
 float ellipsoid(vec3 p, vec3 r) {
     float k0=length(p/r), k1=length(p/(r*r));
     return k0*(k0-1.0)/max(k1,0.0001);
@@ -263,6 +265,12 @@ void main() {
                 col=mix(vec3(1.0,0.30,0.18),vec3(1.0,0.02,0.01),smoothstep(0.10,0.65,eyeRadius));
             else
                 col+=vec3(0.85,0.015,0.0)*exp(-max(eyeRadius-0.8,0.0)*2.4);
+        }
+        // Camera on: red pupils.
+        if(cameraOn>0.5 && material>0.5 && p.z>0.0) {
+            vec2 look=gaze*vec2(-0.060+0.030*glance,0.018);
+            float iris=length(vec2((p.x-sign(p.x)*0.30-look.x)*1.15,p.y-0.22-look.y));
+            col=mix(col,vec3(1.0,0.02,0.01),1.0-smoothstep(0.030,0.052,iris));
         }
         if(pool>0.0) {
             vec2 poolPos=(p.xy-vec2(0.0,0.10))/vec2(0.66,0.89);

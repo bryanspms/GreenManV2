@@ -8,6 +8,7 @@
     <ProjectReference Include="..\GreenMan.Core\GreenMan.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="FlashCap" Version="1.14.0" />
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.1" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="SkiaSharp" Version="2.88.9" />

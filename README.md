@@ -120,10 +120,27 @@ Microphone transcription needs **both** the `whisper-cli` executable **and** a c
    Place the downloaded file there. On Windows, a similar location is `C:\Users\<username>\AppData\Local\GreenManV2\models\`.
 4. Open **Settings**. Set **whisper-cli executable** to `whisper-cli` if it is on `PATH`, or to its full path. Set **Whisper GGML model** to the full path of the downloaded `.bin` file, then click **Save**. Use an absolute path, not `~` or `%LOCALAPPDATA%`.
 5. On Linux, install `arecord` (provided by `alsa-utils` on Ubuntu) and configure an ALSA input device. On Windows, recording uses NAudio and a working microphone.
+6. In **Settings → Microphone**, choose the microphone Green Man listens to, or **System default**, then click **Save**. Use **Refresh devices** after connecting or disconnecting hardware. A saved microphone that is missing is not replaced with another one.
+
+On Linux, microphones are listed from PipeWire (`pw-dump` and the PipeWire ALSA plugin), falling back to ALSA hardware devices from `arecord -l`. On Windows, microphones are identified by name, so identical models are told apart only by their order.
 
 Click **Mic** to record, then **Stop mic** to transcribe. While recording, the button is red and the avatar's eyes glow bright red; both return to normal when recording stops. Recording stops automatically after 60 seconds. While transcription is running, the button cancels it. The recognized text is inserted into the prompt; it is not sent until you submit the prompt.
 
 If you see **“Configure an existing whisper.cpp GGML model in Settings”**, check the *model* field separately from the executable field and confirm that the `.bin` file exists and is readable.
+
+### Video camera
+
+Green Man can send the selected model a still picture from your camera. This needs a model that accepts images. Choose the camera in **Settings → Video camera**, then click **Save**. On Linux, capture needs `gst-launch-1.0` with the V4L2 and JPEG plugins (`sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good` on Ubuntu); Windows uses DirectShow.
+
+The camera turns on when you:
+
+- Click **Video**. This also starts hands-free voice input, if transcription is configured (see above): speak, and each sentence is sent when you pause, then Green Man listens again. Anything in the room that is loud enough can be sent. Click **Stop mic** to stop listening and keep the video.
+- Send a short request about your surroundings without attachments, such as "what am I holding?", "describe what you see", or "look at this". Only a few English phrasings are recognized.
+- Approve the assistant's `capture_camera_frame` tool in **Assistant** mode. No approval is asked while video is already on.
+
+While video is on, a preview window is open, the **Video** button is red, the avatar's pupils are red, and **a current picture is attached to every message you send**, including to cloud models. The camera stays on until you click **Video** again or close the preview. Pictures are scaled to at most 1024 pixels wide, are not saved in conversation history, and are not sent again with later messages. If the selected camera is missing or in use, Green Man reports it and does not substitute another camera.
+
+Linux capture has been tested with MJPEG USB webcams. Windows camera capture has not been runtime-tested.
 
 ### Speech output
 
@@ -144,7 +161,7 @@ This checks configured tools and files, not whether audio devices work. Linux re
 ## Privacy and local data
 
 - Prompts, attachments, and approved tool results are sent to the selected model. Cloud endpoints receive this content remotely. Screenshots require approval and can contain sensitive information; they cannot be redacted before being sent to the selected model.
-- Microphone transcription runs locally. Temporary audio and transcripts are removed after normal completion, failure, or cancellation; a crash or forced termination may leave temporary files behind. Speech output can be heard by others nearby.
+- Microphone transcription runs locally. With video on, transcribed sentences are sent to the selected model without waiting for you to submit them, together with a camera picture. Temporary audio and transcripts are removed after normal completion, failure, or cancellation; a crash or forced termination may leave temporary files behind. Speech output can be heard by others nearby.
 - The optional **Record** checkbox saves approved actions to `dataset.jsonl` in Green Man's local application data directory. Redaction is best-effort and may miss sensitive information.
 - Conversation messages and text document excerpts are automatically stored unencrypted in `conversation.jsonl` under the local application data directory and may be sent to cloud providers. Images, tool results, and thinking segments are not saved. On Linux, newly created history files are accessible only to the current user; on Windows, access follows the directory's permissions. Clearing history does not delete the separate action dataset.
 - Settings are stored in the user's local application data directory under `GreenManV2`. API keys use `secret-tool`/libsecret on Linux or DPAPI on Windows. If secure storage is unavailable or fails, keys may fall back to memory and not persist across restarts.
