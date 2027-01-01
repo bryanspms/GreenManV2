@@ -4,13 +4,17 @@
 It uses the existing Avalonia OpenGL bindings; no additional packages or assets are required.
 Set/bind `State` (`AvatarState`) and `LipSync` (`AvatarLipSyncFrame`). Inputs are
 clamped and smoothed. A zero/default lip-sync frame keeps the mouth closed even in
-Speaking state; this renderer does not invent or capture audio. Set `LowQuality` to
+Speaking state; this renderer does not invent or capture audio. The Speaking state
+also zooms the head in slightly. Set `LowQuality` to
 reduce shader work. Rendering uses an opaque dark background.
 Set `IsWaitingForModelOutput` to highlight the pupils yellow while awaiting the
 first model output; this is not a direct model-loading signal.
 The `Listening` state turns the eyes bright red with a halo around them.
+Set `IsCameraActive` to turn the pupils red while the camera is on; it also keeps
+the avatar from going idle.
 Set `IsPondering` to ease the pupils up and toward screen left, where they dart
-side to side at random intervals while the brows occasionally scrunch.
+side to side at random intervals while the eyebrows move: one at a time is raised
+and held briefly, and now and then one or both scrunch.
 
 Bind `RenderError` to a visible error overlay **above** the control. Avalonia 11's
 composition surface can cover the control's own fallback text after a context has

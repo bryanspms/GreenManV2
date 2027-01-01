@@ -88,6 +88,7 @@ public partial class MainWindow : Window
         var rejectButton = this.FindControl<Button>("RejectButton");
         var chatModeButton = this.FindControl<Button>("ChatModeButton");
         var assistantModeButton = this.FindControl<Button>("AssistantModeButton");
+        var autopilotModeButton = this.FindControl<Button>("AutopilotModeButton");
         var settingsButton = this.FindControl<Button>("SettingsButton");
         var closeSettingsButton = this.FindControl<Button>("CloseSettingsButton");
         var saveSettingsButton = this.FindControl<Button>("SaveSettingsButton");
@@ -201,6 +202,11 @@ public partial class MainWindow : Window
         if (assistantModeButton is not null)
         {
             assistantModeButton.Click += (_, _) => _viewModel.SelectedMode = "Assistant";
+        }
+
+        if (autopilotModeButton is not null)
+        {
+            autopilotModeButton.Click += (_, _) => _viewModel.SelectedMode = "Autopilot";
         }
 
         if (settingsButton is not null && settingsPanel is not null)

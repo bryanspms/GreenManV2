@@ -1,33 +1,37 @@
 # Green Man v2 — Phased Implementation Plan
 
-**Version:** 2.1.0-draft  
-**Companion Document:** `Architecture.md`  
-**Target Stack:** C#, .NET 10, Avalonia UI (MVVM), Hybrid LLM Backends (Local Ollama / `llama-server` + Cloud APIs)  
-**Target Platforms:** Linux (Ubuntu / X11 & Wayland), Windows (10/11)
+**Status:** Phases 1–11 are implemented; differences from the original plan are noted in place.  
+**Companion document:** [Software architecture](green_man_v2_architecture.md)  
+**Target stack:** C#, .NET 10, Avalonia 11, local Ollama and OpenAI-compatible cloud APIs  
+**Target platforms:** Linux (Ubuntu / GNOME), Windows (10/11). Windows code compiles but has not been runtime-tested.
 
 ---
 
 ## 1. Purpose & Methodology
 
-This document breaks **Green Man v2** into small, independently verifiable implementation chunks (1–3 hours each). Every chunk ends with an automated or CLI-runnable **Verification Test Script**.
+This document records how **Green Man v2** was broken into small implementation chunks, what each one delivered, and how to verify it. Run all automated tests with `dotnet test GreenMan.sln`.
 
 ### Feature Checklist (Existing v1 + New v2 Agent Capabilities)
 
 | Feature | v2 Component | Chunk |
 | :--- | :--- | :--- |
 | Selectable Model (**Local & Cloud**) | `ProviderRouter` (`Ollama` + OpenAI-Compatible/Cloud) | **Chunk 2.1, 4.2** |
-| Input prompt (text) | `PromptInputViewModel` | **Chunk 2.1, 4.1** |
+| Input prompt (text) | `MainViewModel` / `MainWindow` | **Chunk 2.1, 4.1** |
 | Prompt elapsed time & token stats | `Stopwatch` / `ChatResponseMetrics` | **Chunk 2.2, 4.3** |
-| CPU & GPU utilization + temperature | `ISystemTelemetryService` | **Chunk 3.1, 3.2, 4.3** |
-| Selectable workspace folder | `IWorkspaceService` | **Chunk 5.1** |
+| CPU & GPU utilization + temperature | `ISystemTelemetry` | **Chunk 3.1, 3.2, 4.3** |
+| Selectable workspace folder | Folder picker + `settings.json` | **Chunk 5.1** |
 | Reading documents & supported file types | `IDocumentReaderService` | **Chunk 5.2** |
 | Pasting text, images, or supported files | Clipboard + Drag-and-Drop Attachment | **Chunk 5.3** |
 | **Assistant Mode** (Window control + multi-step loop) | `AssistantOrchestrator` + `IWindowManager` | **Chunk 6.1, 6.2** |
 | **Web Search & Webpage Fetching** | `IWebSearchService` (`web_search`, `fetch_webpage`) | **Chunk 6.3** |
 | **File Write / Edit / Patch & Shell Execution** | `IFileSystemTool` + `IShellExecutor` | **Chunk 6.4** |
-| Approved actions JSONL recording | `JsonlExporter` + `PiiScrubber` | **Chunk 6.5** |
+| Approved actions JSONL recording | `ApprovedActionRecorder` + `PiiScrubber` | **Chunk 6.5** |
 | Voice output (TTS) | `ITextToSpeechService` | **Chunk 7.1** |
 | Microphone input (STT) | `ISpeechToTextService` | **Chunk 7.2** |
+| Persistent memories | `PersistentMemoryStore` | **Phase 8** |
+| GPU monitoring selection | `ISystemTelemetry` | **Phase 9** |
+| Animated avatar | `AvatarWindow` / `HologramAvatarControl` | **Phase 10** |
+| Camera vision and microphone/camera selection | `ICameraCapture` / `ICameraCatalog` | **Phase 11** |
 
 ---
 
@@ -43,9 +47,17 @@ flowchart LR
     P6["Phase 6: Agent Tools (Desktop, Web, File I/O, Shell, JSONL)"]
     P7["Phase 7: Voice & Mic"]
 
+    P8["Phase 8: Persistent Memories"]
+    P9["Phase 9: GPU Selection"]
+    P10["Phase 10: Avatar"]
+    P11["Phase 11: Camera Vision"]
+
     P1 --> P2 --> P4
     P1 --> P3 --> P4
     P4 --> P5 --> P6 --> P7
+    P4 --> P8
+    P4 --> P9
+    P7 --> P10 --> P11
 ```
 
 ---
@@ -53,7 +65,7 @@ flowchart LR
 ## Phase 1: Solution Skeleton & Core Abstractions
 
 ### Chunk 1.1 — Create .NET 10 Solution & Project Structure
-**Goal:** Establish the clean compile-time boundaries defined in `Architecture.md`.
+**Goal:** Establish the clean compile-time boundaries defined in the [architecture](green_man_v2_architecture.md).
 
 * **Tasks:**
   1. Create `GreenMan.sln` with:
@@ -61,20 +73,16 @@ flowchart LR
      * `src/GreenMan.Platform.Linux`
      * `src/GreenMan.Platform.Windows`
      * `src/GreenMan.Desktop`
-     * `tests/GreenMan.Tests`
-  2. Add core interfaces in `GreenMan.Core/Abstractions/`:
-     * `ILLMProvider.cs`, `ISecretStore.cs`, `ISystemTelemetryService.cs`
-     * `IWorkspaceService.cs`, `IDocumentReaderService.cs`, `IFileSystemTool.cs`
+     * `tests/GreenMan.Core.Tests`
+  2. Add core interfaces in `src/GreenMan.Core/Interfaces/`, for example:
+     * `ILlmProvider.cs`, `ISecretStore.cs`, `ISystemTelemetry.cs`
+     * `IDocumentReaderService.cs`, `IFileSystemTool.cs`
      * `IWebSearchService.cs`, `IShellExecutor.cs`, `IWindowManager.cs`
      * `ITextToSpeechService.cs`, `ISpeechToTextService.cs`
-* **Verification Script (`scripts/verify_chunk_1_1.sh`):**
+* **Verification:**
   ```bash
-  #!/usr/bin/env bash
-  set -e
-  dotnet restore GreenMan.sln
-  dotnet build GreenMan.sln -c Debug --no-restore
-  dotnet test tests/GreenMan.Tests/GreenMan.Tests.csproj --no-build
-  echo "[PASS] Chunk 1.1: Solution builds cleanly and test runner executes."
+  dotnet build GreenMan.sln
+  dotnet test GreenMan.sln
   ```
 
 ---
@@ -85,10 +93,12 @@ flowchart LR
 **Goal:** Seamlessly discover and route requests to both local and cloud models.
 
 * **Tasks:**
-  1. Implement `OllamaProvider : ILLMProvider` (`GET /api/tags`, `POST /api/chat`).
-  2. Implement `OpenAICompatibleProvider : ILLMProvider` (`POST /v1/chat/completions` with tool-calling support) covering OpenAI, OpenRouter, Gemini OpenAI-compat, and `llama-server`.
+  1. Implement `OllamaProvider : ILlmProvider` (`GET /api/tags`, `POST /api/chat`).
+  2. Implement `OpenAICompatibleProvider : ILlmProvider` (`GET /v1/models`, `POST /v1/chat/completions` with tool-calling support) for OpenAI-compatible endpoints.
   3. Implement `ProviderRouter` that resolves model IDs prefixed with source tags (e.g., `local:qwen3-vl:4b-instruct`, `cloud:gpt-4o`).
   4. Implement `ISecretStore` (OS keyring on Linux/Windows) for API keys—never save secrets in `settings.json`.
+
+* **As built:** the OpenAI-compatible provider is registered only as the cloud source, with a fixed model list (`gpt-4o`, `gpt-4o-mini`, `gemini-2.5-pro`, `claude-3-7-sonnet`). To use `llama-server`, enter its address as the Cloud API Base URL.
 
 ### Chunk 2.2 — Prompt Elapsed Time & Response Metrics
 **Goal:** Measure end-to-end latency and token usage across both local and cloud calls.
@@ -98,20 +108,20 @@ flowchart LR
   2. Return `ChatResponseMetrics` (`ElapsedTime`, `TimeToFirstToken`, `PromptTokens`, `CompletionTokens`, `ProviderType`, `ModelName`).
 * **Verification Test:**
   ```bash
-  dotnet test tests/GreenMan.Tests --filter "FullyQualifiedName~ProviderRouterTests"
+  dotnet test tests/GreenMan.Core.Tests --filter "FullyQualifiedName~ProviderRouterTests"
   ```
-  *Pass criteria:* Routes `local:*` and `cloud:*` requests to the correct mock/live handler, handles missing API keys gracefully, and reports `ElapsedTime > 0ms`.
+  *Pass criteria:* `local:*` and `cloud:*` model IDs route to the matching provider.
 
 ---
 
 ## Phase 3: System Telemetry (CPU & GPU Utilization / Temperature)
 
 ### Chunk 3.1 — Linux Telemetry Service (`GreenMan.Platform.Linux`)
-* CPU usage from `/proc/stat`, CPU temp from `/sys/class/thermal/thermal_zone*/temp`.
-* GPU usage & temp from `nvidia-smi` (with AMD/Intel `drm`/`hwmon` fallback).
+* CPU usage from the change in `/proc/stat` between samples, CPU temp from the CPU's own `hwmon` sensor or thermal zone.
+* GPU usage & temp from `nvidia-smi` for NVIDIA, and from DRM/`hwmon` files for other GPUs.
 
 ### Chunk 3.2 — Windows Telemetry Service (`GreenMan.Platform.Windows`)
-* CPU usage via `GetSystemTimes` / `PerformanceCounter`, GPU usage/temp via `nvidia-smi` (safe `"N/A"` fallback).
+* CPU usage via a `PerformanceCounter` kept between samples, GPU usage/temp via `nvidia-smi` (unavailable values show `--`). CPU temperature is not read.
 
 * **Verification Script:**
   ```bash
@@ -123,11 +133,12 @@ flowchart LR
 ## Phase 4: Minimalist Avalonia UI Shell
 
 ### Chunk 4.1 — Main Window, Theme & Prompt Input
-* Fluent Light/Dark theme, Markdown chat view, multi-line input (`Enter` to send, `Shift+Enter` for newline).
+* Fluent Light/Dark theme, selectable plain-text chat view, multi-line input with spell checking (`Enter` to send, `Shift+Enter` for newline).
+* Markdown rendering was planned but is not implemented.
 
 ### Chunk 4.2 — Selectable Model Dropdown (Local/Cloud Badge) & Mode Toggle
-* Model dropdown grouped by `[Local]` and `[Cloud]`.
-* Segmented toggle: **Chat Mode** vs. **Assistant Mode**.
+* Model dropdown listing `local:` and `cloud:` model IDs.
+* Toggle buttons: **Chat**, **Assistant** and **Autopilot**.
 * Header indicator dot: **Green = Local**, **Blue = Cloud**, **Red = Offline**.
 * Compact **Settings** panel to configure Cloud API Base URL, API Key (stored in `ISecretStore`), Search API key, and **Permission Profile** (`Strict` / `Workspace-Auto`).
 
@@ -149,9 +160,9 @@ flowchart LR
 * Native folder picker via `TopLevel.StorageProvider.OpenFolderPickerAsync(...)`, persisted in `settings.json`.
 
 ### Chunk 5.2 — Document Reader Service (`IDocumentReaderService`)
-* Plain text/code (`.txt`, `.md`, `.json`, `.csv`, `.cs`, `.py`, `.js`, `.ts`, `.html`, `.xml`, `.yaml`, `.log`).
+* Plain text/code (`.txt`, `.md`, `.json`, `.csv`, `.cs`, `.py`, `.js`, `.ts`, `.html`, `.xml`, `.yaml`, `.yml`, `.log`).
 * Rich docs: `.pdf` (`PdfPig`), `.docx` (`DocumentFormat.OpenXml`).
-* Vision images: `.png`, `.jpg`, `.webp` base64-encoded.
+* Vision images: `.png`, `.jpg`, `.jpeg`, `.webp` base64-encoded.
 
 ### Chunk 5.3 — Pasting Text, Images, or Supported Files
 * Handle `Ctrl+V` paste and `DragDrop.DropEvent` on prompt input to attach files/images as removable chips above the input box.
@@ -160,16 +171,17 @@ flowchart LR
 
 * **Verification Test:**
   ```bash
-  dotnet test tests/GreenMan.Tests --filter "FullyQualifiedName~DocumentReaderTests"
+  dotnet test tests/GreenMan.Core.Tests --filter "FullyQualifiedName~DocumentReaderTests"
   ```
 
 ---
 
 ## Phase 6: Agentic Tools (Desktop, Web, File Write, Shell) & JSONL
 
-**Current progress:** Assistant mode streams model responses and tool activity, limits each prompt to eight tool calls, and offers Stop and inline approvals. Filesystem, shell, web, window, and screen-capture tools are implemented.
+**Current progress:** Assistant mode streams model responses and tool activity, limits each prompt to eight tool calls, and offers Stop and inline approvals. Filesystem, shell, web, window, screen-capture and camera tools are implemented.
 
 * **Permissions:** Strict automatically allows reads within the selected workspace and asks before changes. Workspace-Auto also permits workspace edits without approval. Deletes, shell commands, web requests, window changes, and paths outside the workspace require approval. Outside-workspace mutations ask first to read the target for a preview, then separately to perform the change. Approvals do not prevent other processes from changing files concurrently.
+* **Autopilot:** the same tools as Assistant mode, with every approval granted automatically and each approved action listed in the chat.
 * **Files:** Paths containing symbolic links or reparse points are rejected. Text reads and writes are limited to 256 KiB; deletion is limited to 20 MiB. `patch_file` replaces exactly one occurrence of `old_text`, rather than accepting a unified patch. The displayed write/patch preview is a unified diff; the actual target path is displayed separately. Linux filesystem tools require `openat2` support (Linux 5.6 or newer) and mounted `/proc`.
 * **Web:** Enter a Brave Search API key in **Settings → Search API key** and click **Save** for `web_search`. Approved page fetches accept public HTTP(S) addresses only, do not follow redirects, and are limited to 256 KiB and 15 seconds. Search queries are sent to Brave; other fetched URLs are sent to their respective servers.
 * **Recording:** The **Record** checkbox opt-in saves explicitly approved actions to `dataset.jsonl` in GreenMan's local application data directory. Redaction is best-effort and may miss sensitive information; review recordings before sharing them.
@@ -201,14 +213,14 @@ The bridge exposes window operations on the user's session D-Bus; other applicat
 
 ### Chunk 6.3 — Web Search & Webpage Fetching (`IWebSearchService`)
 * **Tasks:**
-  1. Implement `web_search(query, max_results)` supporting pluggable backends (e.g., Brave Search API, Tavily, or self-hosted SearXNG).
-  2. Implement `fetch_webpage(url)` using `HttpClient` + lightweight HTML-to-Markdown/text extraction with response truncation and timeout limits.
+  1. Implement `web_search(query, max_results)` behind `IWebSearchService`. Only the Brave Search API backend is implemented.
+  2. Implement `fetch_webpage(url)` using `HttpClient` + HTML text extraction with response size and timeout limits.
 
 ### Chunk 6.4 — File Read/Write/Patch & Shell Executor (`IFileSystemTool`, `IShellExecutor`)
 * **Tasks:**
   1. Implement `read_file`, `list_directory`, `search_files`, `write_file`, `patch_file`, and `delete_file`.
   2. Generate clean unified diffs before executing `write_file` / `patch_file` under **Strict** mode.
-  3. Implement `run_shell_command(command, working_dir, timeout_sec)` using `/bin/bash` (Linux) or `pwsh`/`cmd.exe` (Windows) with stdout/stderr capture and size cap.
+  3. Implement `run_shell_command(command, working_dir, timeout_sec)` using `/bin/bash` (Linux) or `cmd.exe` (Windows) with stdout/stderr capture and size cap.
 
 ### Chunk 6.5 — "Record Approved Actions" JSONL Pipeline
 * Add **Record** toggle in header.
@@ -216,9 +228,9 @@ The bridge exposes window operations on the user's session D-Bus; other applicat
 
 * **Verification Test:**
   ```bash
-  dotnet test tests/GreenMan.Tests --filter "FullyQualifiedName~ToolExecutionTests|FullyQualifiedName~DatasetExportTests"
+  dotnet test tests/GreenMan.Core.Tests --filter "FullyQualifiedName~Tool|FullyQualifiedName~Orchestrator"
   ```
-  *Pass criteria:* Mocked web search/fetch returns clean Markdown; file patch generates valid diff; unapproved mutating tools never execute; approved tools log sanitized single-line JSONL.
+  *Pass criteria:* Unapproved tools never execute; file previews and limits are enforced; approved actions are recorded with redaction.
 
 ---
 
@@ -234,20 +246,38 @@ Audio remains local: transcription uses `whisper-cli`, not the selected cloud pr
 * On either platform, install/build [whisper.cpp](https://github.com/ggml-org/whisper.cpp), obtain a compatible GGML model, and set **whisper-cli executable** and **Whisper GGML model** in Settings. The executable defaults to `whisper-cli` on `PATH`; an absolute executable path may also be used. No models are downloaded automatically.
 * Run `dotnet run --project src/GreenMan.Desktop -- --check-audio` to check tool and model configuration without recording or playing audio. The command exits nonzero when a prerequisite is missing; it does not test the audio devices.
 
-Linux recording, playback, and transcription orchestration have automated tests using simulated audio tools. The real microphone and Windows audio devices have not been runtime-tested in this environment.
+Linux recording, playback, and transcription orchestration have automated tests using simulated audio tools. Windows audio devices have not been runtime-tested.
 
 ### Chunk 7.1 — Local Text-to-Speech (`ITextToSpeechService`)
-* Linux: `piper` (with `espeak-ng` fallback). Windows: `System.Speech.Synthesis` or `piper`.
+* Linux: `piper` when a voice is configured, otherwise `espeak-ng`. Windows: `System.Speech.Synthesis`.
 * Speaker toggle on messages + global **Auto-Speak** setting.
 
 ### Chunk 7.2 — Local Microphone Input / Speech-to-Text (`ISpeechToTextService`)
-* Record 16kHz mono `.wav` (`arecord`/`pw-record` on Linux, `NAudio` on Windows).
-* Transcribe via local `whisper.cpp` (or cloud Whisper endpoint when a cloud provider is active).
+* Record 16kHz mono `.wav` (`arecord` on Linux, `NAudio` on Windows).
+* Transcribe locally with `whisper.cpp`. No cloud transcription is implemented.
 
 * **Verification Script:**
   ```bash
   dotnet run --project src/GreenMan.Desktop -- --check-audio
   ```
+
+---
+
+## Phase 8: Persistent Memories
+
+* `/remember`, `/memories` and `/forget`, with suggestions while typing. See the [memory guide](persistent_slash_command_memory_guide.md).
+
+## Phase 9: GPU Monitoring Selection
+
+* Choose the monitored GPU in Settings. See the [GPU guide](gpu_selection_implementation_guide.md).
+
+## Phase 10: Animated Avatar
+
+* A separate window with a procedurally rendered head, state animations and lip sync. See the [avatar document](green_man_v2_3d_hologram_avatar_plan.md).
+
+## Phase 11: Camera Vision
+
+* Microphone and camera selection in Settings, live preview, hands-free visual conversation and the `capture_camera_frame` tool. See the [camera specification](camera_vision_integration_spec.md).
 
 ---
 

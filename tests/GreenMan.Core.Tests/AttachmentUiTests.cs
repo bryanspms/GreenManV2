@@ -1888,6 +1888,21 @@ public sealed class AttachmentUiTests
                     fileWindow.Close();
                 }
 
+                await File.WriteAllTextAsync(path, "original\n");
+                var autoProvider = new ToolProvider("write_file",
+                    System.Text.Json.JsonSerializer.Serialize(new { path = "notes.txt", content = "updated\n" }));
+                var autoRouter = new ProviderRouter();
+                autoRouter.Register(ProviderKind.Local, autoProvider);
+                var autoChat = new MainViewModel(store, startBackground: false, autoRouter)
+                {
+                    SelectedModel = "local:test",
+                    SelectedMode = "Autopilot",
+                    Prompt = "update the file"
+                };
+                await autoChat.SendPromptAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("updated\n", await File.ReadAllTextAsync(path));
+                Assert.Contains(autoChat.Messages, m => m.Content.StartsWith("Autopilot approved write_file", StringComparison.Ordinal));
+
                 foreach (var approve in new[] { false, true })
                 {
                     var screenProvider = new ToolProvider("capture_screen", "{}");

@@ -61,13 +61,28 @@ The camera session can be started in **three** ways:
 
 ## 5. Implementation Checklist
 
-* [ ] Add **`Video`** toggle button immediately next to the **`Mic`** button.
-* [ ] Implement centralized `set_video_state(active: bool)` handler to sync:
+* [x] Add **`Video`** toggle button immediately next to the **`Mic`** button.
+* [x] Implement centralized `set_video_state(active: bool)` handler to sync:
   * Camera capture start/stop and device release.
   * Separate live preview window open/close (plus handling the user clicking the window's `X` button).
   * `Video` button styling (normal ↔ red).
   * Avatar pupil color (normal ↔ red when Avatar is displayed).
-* [ ] Buffer the latest frame in memory and attach it on voice/text turns while `is_video_active` is true.
-* [ ] Register `capture_camera_frame()` tool so the assistant can inspect the camera on its own when needed.
-* [ ] Resize/compress snapshots before sending to the local multimodal `llama-server` (`mmproj`) endpoint.
-* [ ] Ensure clean error handling if no camera is detected or if the device is already in use.
+* [x] Buffer the latest frame in memory and attach it on voice/text turns while `is_video_active` is true.
+* [x] Register `capture_camera_frame()` tool so the assistant can inspect the camera on its own when needed.
+* [x] Resize/compress snapshots before sending to the multimodal model.
+* [x] Ensure clean error handling if no camera is detected or if the device is already in use.
+
+---
+
+## 6. Implementation Notes
+
+The specification is implemented. It differs from the text above as follows:
+
+* **Names:** `set_video_state` is `SetVideoState(bool)` in [`MainViewModel.Video.cs`](src/GreenMan.Desktop/MainViewModel.Video.cs), and `is_video_active` is `IsVideoActive`.
+* **Capture:** no OpenCV. Linux uses `gst-launch-1.0` (GStreamer); Windows uses FlashCap and SkiaSharp, and has not been runtime-tested.
+* **Frames:** at most 1024 px wide, JPEG quality 82.
+* **Model server:** frames go to whichever model is selected. Ollama receives them through its `images` field. The `image_url` payload shown above is used for OpenAI-compatible endpoints, which is how `llama-server` is reached (through the Cloud API Base URL setting).
+* **Voice:** listening is hands-free while video is on; a sentence is sent after a pause. **Stop mic** stops listening and leaves video on.
+* **Approval:** `capture_camera_frame` needs approval only when video is off.
+* **Privacy:** a frame is attached to one request only and is not saved or resent.
+* **Device:** the camera is chosen in Settings.

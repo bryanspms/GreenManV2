@@ -420,12 +420,14 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
             {
                 OnPropertyChanged(nameof(IsChatMode));
                 OnPropertyChanged(nameof(IsAssistantMode));
+                OnPropertyChanged(nameof(IsAutopilotMode));
             }
         }
     }
 
     public bool IsChatMode => SelectedMode == "Chat";
     public bool IsAssistantMode => SelectedMode == "Assistant";
+    public bool IsAutopilotMode => SelectedMode == "Autopilot";
 
     public string Status
     {
@@ -990,18 +992,23 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         ChatStreamKind? previousKind = null;
         try
         {
-            if (IsAssistantMode)
+            if (IsAssistantMode || IsAutopilotMode)
             {
+                var autopilot = IsAutopilotMode;
                 var assistantInstructions = _settings.WorkspacePath is null
-                    ? "No workspace is selected. File tools require absolute paths and approval outside a workspace. "
+                    ? "No workspace is selected. File tools require absolute paths" + (autopilot ? ". " : " and approval outside a workspace. ")
                     : "A workspace is selected. Relative file paths are resolved within it; use '.' to list its root. ";
-                assistantInstructions += "Use tool results to determine whether actions succeeded, and request approval where required. " +
+                assistantInstructions += "Use tool results to determine whether actions succeeded" +
+                    (autopilot
+                        ? ". The user has granted permission in advance, so use tools without asking for confirmation. "
+                        : ", and request approval where required. ") +
                     "Each shell tool call runs in a fresh process, so activation and directory changes do not persist between calls.";
                 if (OperatingSystem.IsLinux())
                     assistantInstructions += " For Python project dependencies, prefer a project-local virtual environment; " +
                         "use its Python executable with -m pip rather than sudo pip or sudo python -m pip. " +
                         "Do not bypass externally managed Python restrictions. If venv support is missing, " +
-                        "explain how to install the appropriate OS package and obtain approval before system changes.";
+                        "explain how to install the appropriate OS package" +
+                        (autopilot ? "." : " and obtain approval before system changes.");
                 if (memoryInstructions.Length > 0) assistantInstructions += "\n\n" + memoryInstructions;
                 history.Insert(0, new ChatMessage("system", assistantInstructions));
                 using var web = new WebSearchService(SearchApiKey);
@@ -1024,7 +1031,10 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
                 GreenMan.Core.Models.ToolCallCompletion? finalCompletion = null;
                 var answer = await orchestrator.RunAsync(
                     new LlmRequest(selectedModel, history),
-                    (preview, token) => RequestApprovalAsync(preview, selectedModel, recorder is not null, token),
+                    // Leaving Autopilot during a run brings the prompts back for the remaining actions.
+                    (preview, token) => autopilot && IsAutopilotMode
+                        ? ApproveAutomaticallyAsync(preview, token)
+                        : RequestApprovalAsync(preview, selectedModel, recorder is not null, token),
                     async text => await Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         activity.Content = text;
@@ -1320,6 +1330,16 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     }
 
     public void ResolveApproval(bool approved) => _approval?.TrySetResult(approved);
+
+    private async Task<bool> ApproveAutomaticallyAsync(ToolApproval preview, CancellationToken cancellationToken)
+    {
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Messages.Add(new ChatEntry("Activity", $"Autopilot approved {preview.ToolName}: {preview.Target}", includeInHistory: false));
+        });
+        return true;
+    }
 
     private async Task<bool> RequestApprovalAsync(ToolApproval preview, string model, bool recording, CancellationToken cancellationToken)
     {

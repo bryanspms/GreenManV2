@@ -1,6 +1,6 @@
 # Green Man v2
 
-Green Man is a Linux and Windows desktop assistant built with .NET 10 and Avalonia. It supports local Ollama models, OpenAI-compatible endpoints, document attachments, optional assistant tools, and local speech input and output.
+Green Man is a Linux and Windows desktop assistant built with .NET 10 and Avalonia. It supports local Ollama models, OpenAI-compatible endpoints, document attachments, optional assistant tools, local speech input and output, and camera vision. The Windows build compiles but has not been runtime-tested on Windows.
 
 ## Requirements
 
@@ -25,15 +25,16 @@ Run the automated tests with:
 dotnet test GreenMan.sln
 ```
 
-For local chat, install and start Ollama, download a model using `ollama pull <model-name>`, and select it in Green Man's model dropdown. For an OpenAI-compatible service, open **Settings**, enter the **Cloud API base URL** and any required **Cloud API key**, click **Save**, and select an appropriate cloud model. The current cloud model list is fixed; compatibility and model availability depend on the endpoint.
+For local chat, install and start Ollama, download a model using `ollama pull <model-name>`, and select it in Green Man's model dropdown. For an OpenAI-compatible service, open **Settings**, enter the **Cloud API base URL** and any required **Cloud API key**, click **Save**, and select an appropriate cloud model. The current cloud model list is fixed; compatibility and model availability depend on the endpoint. To use a local `llama-server`, enter its address as the **Cloud API base URL**; Green Man then labels it **Cloud**.
 
 ## Using the application
 
 - Enter a prompt and press **Enter** to send; **Shift+Enter** adds a newline. **Stop** cancels a running request.
 - The prompt checks spelling offline using American English. Right-click a marked word for suggestions; the context-menu key also offers suggestions at the caret.
 - Use **Workspace...** to choose a folder and **Attach files...** to add documents or images. Supported attachments include common text/code files, PDF, DOCX, PNG, JPEG, and WebP, up to 20 MiB each. Images require a vision-capable model. On Linux's Avalonia X11 backend, including XWayland, external file-manager drag-and-drop is unavailable; use **Attach files...** instead.
-- **Chat** sends messages to the selected model. **Assistant** can also request file, shell, web, window, and screen-capture tools. Tool use depends on model support.
-- **Strict** permissions require approval for changes; **Workspace-Auto** also allows edits within the selected workspace without approval. Shell commands, deletes, web requests, window changes, and outside-workspace access require approval. Review each request before approving it.
+- **Chat** sends messages to the selected model. **Assistant** can also request file, shell, web, window, screen-capture, and camera tools. Tool use depends on model support. **Autopilot** has the same tools but runs every action without asking, in any permission profile; each approved action is listed in the chat. The button for the current mode is green.
+- In Autopilot, the model can run shell commands, delete files, capture the screen and turn on the camera on its own. Text it reads from web pages or files can steer it, so use it only for tasks and content you trust. **Stop** cancels the request, and switching to another mode brings the prompts back for its remaining actions. With hands-free voice input on, anything the microphone hears can be sent as a prompt.
+- In Assistant mode, **Strict** permissions require approval for changes; **Workspace-Auto** also allows edits within the selected workspace without approval. Shell commands, deletes, web requests, window changes, screen captures, and outside-workspace access require approval. Review each request before approving it.
 - The status bar shows elapsed time, token speed when available, and available system telemetry.
 
 ### Conversation history and context
@@ -58,11 +59,11 @@ Clearing conversation history does not remove memories. Conversely, forgetting a
 
 Click **Avatar** to open the green wireframe-like plasma face in a separate window. Move or resize it with the normal window controls; close it independently and click **Avatar** to reopen it. The window requests always-on-top without taking focus when opened. Window managers may ignore that request, and it cannot override secure desktops or exclusive full-screen applications.
 
-The face reflects listening, thinking, and speaking states. Piper speech on Linux provides approximate mouth movement from the generated audio; Windows System.Speech uses viseme events. Linux's default `espeak-ng` voice has no synchronized mouth animation. The window shows when lip sync is unavailable or approximate.
+The face reflects listening, thinking, and speaking states. Piper speech on Linux provides approximate mouth movement from the generated audio; Windows System.Speech uses viseme events. Linux's default `espeak-ng` voice has no synchronized mouth animation. The window shows when lip sync is unavailable or approximate. While he is speaking, the head zooms in slightly, then eases back when he stops.
 
 The pupils glow yellow while waiting for the first model output, including a tool call, and return to normal afterward. This is an approximation of loading: it can also include network delays, queueing, or prompt processing, even when the model is already loaded.
 
-While the assistant is thinking, the avatar's pupils look up and to the left and dart back and forth at random, and he scrunches his eyebrows now and then. They return to normal when he starts speaking; with auto-speak off, they return when the answer text appears.
+While the assistant is thinking, the avatar's pupils look up and to the left and dart back and forth at random, and his eyebrows move at random: one is raised and held for a moment, or he scrunches one or both. They return to normal when he starts speaking; with auto-speak off, they return when the answer text appears.
 
 While speech plays, the avatar window shows subtitles with the current word highlighted. Windows uses speech-engine word events; Linux estimates word timing and labels it approximate, so highlighting can drift from the audio. Subtitles use the same cleaned text sent to the voice and disappear when playback stops.
 
@@ -93,6 +94,8 @@ Use `./.venv/bin/python` to run the project, or activate the environment with `s
 In **Settings → GPU to monitor**, choose a GPU or **Automatic**, then click **Save**. Use **Refresh GPUs** after connecting or disconnecting hardware. Hover over the status-bar telemetry to see the monitored GPU; `--` means a metric is unavailable.
 
 On Linux, Automatic prefers the first detected AMD GPU, then the first other GPU. Devices are identified by PCI address when available; if a saved address disappears, the selection remains unavailable until reconnected or reselected. A PCI address identifies a slot and may be reused by different hardware. Devices without a PCI address use their DRM card number, which can change or be reused. On Windows, the picker currently lists NVIDIA GPUs detected by `nvidia-smi`; AMD and Intel enumeration is not implemented. Hardware or drivers may not expose utilization or temperature.
+
+CPU usage is the load since the previous reading. On Linux, the temperature comes from the CPU's own sensor (`coretemp`, `k10temp`, `zenpower`, or an x86 package or CPU thermal zone) and shows `--` if none is found. CPU temperature is not read on Windows.
 
 **This setting changes monitoring only, not inference.** Ollama and `llama-server` run separately and choose their own compute devices. Configure their GPU selection when starting or configuring those backends; for example, a compatible `llama-server` can use its `--device` option. Device names such as `Vulkan1` are backend-specific and may differ between systems.
 
@@ -191,5 +194,9 @@ Green Man is independently built and maintained, and developing it takes time—
 
 ## Further documentation
 
+- [Architecture](green_man_v2_architecture.md): how the application is built, with diagrams.
 - [Implementation plan](green_man_v2_implementation_plan.md): feature details, platform limitations, and verification.
-- [Architecture](green_man_v2_architecture.md): architectural blueprint and design goals; some sections describe planned rather than current behavior.
+- [Holographic avatar](green_man_v2_3d_hologram_avatar_plan.md) and [renderer notes](src/GreenMan.Desktop/Rendering/README.md).
+- [Camera and vision specification](camera_vision_integration_spec.md), with implementation notes.
+- [GPU selection](gpu_selection_implementation_guide.md).
+- [Persistent memory](persistent_slash_command_memory_guide.md).

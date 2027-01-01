@@ -7,9 +7,16 @@ using GreenMan.Core.Interfaces;
 
 namespace GreenMan.Platform.Linux;
 
-public sealed class LinuxSystemTelemetry(string drmPath = "/sys/class/drm", string nvidiaExecutable = "nvidia-smi") : ISystemTelemetry
+public sealed class LinuxSystemTelemetry(
+    string drmPath = "/sys/class/drm",
+    string nvidiaExecutable = "nvidia-smi",
+    string procStatPath = "/proc/stat",
+    string sysClassPath = "/sys/class") : ISystemTelemetry
 {
     private sealed record DrmGpu(GpuDeviceInfo Info, string Path, string? PciAddress);
+
+    private (long Total, long Idle)? _previousCpuTimes;
+    private double _cpuUsage;
 
     public string? SelectedGpuId { get; set; }
 
@@ -32,28 +39,26 @@ public sealed class LinuxSystemTelemetry(string drmPath = "/sys/class/drm", stri
             DateTimeOffset.UtcNow);
     }
 
-    private static async Task<double> GetCpuUsageAsync(CancellationToken cancellationToken)
+    /// <summary>Load since the previous sample; the first call takes two samples a short time apart.</summary>
+    private async Task<double> GetCpuUsageAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var procStat = await File.ReadAllTextAsync("/proc/stat", cancellationToken).ConfigureAwait(false);
-            var cpuLine = procStat.Split('\n').FirstOrDefault(l => l.StartsWith("cpu "));
-            if (cpuLine is not null)
+            if (_previousCpuTimes is null)
             {
-                var parts = cpuLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 5)
-                {
-                    var user = Convert.ToInt64(parts[1]);
-                    var nice = Convert.ToInt64(parts[2]);
-                    var system = Convert.ToInt64(parts[3]);
-                    var idle = Convert.ToInt64(parts[4]);
-                    var total = user + nice + system + idle;
-                    var busy = total - idle;
-                    return total > 0 ? (busy * 100.0) / total : 0.0;
-                }
+                _previousCpuTimes = await ReadCpuTimesAsync(cancellationToken).ConfigureAwait(false);
+                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
             }
 
-            return 0.0;
+            var previous = _previousCpuTimes;
+            var current = await ReadCpuTimesAsync(cancellationToken).ConfigureAwait(false);
+            if (previous is null || current is null) return 0.0;
+
+            var total = current.Value.Total - previous.Value.Total;
+            if (total <= 0) return _cpuUsage;
+            _previousCpuTimes = current;
+            var idle = current.Value.Idle - previous.Value.Idle;
+            return _cpuUsage = Math.Clamp((total - idle) * 100.0 / total, 0.0, 100.0);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -63,37 +68,50 @@ public sealed class LinuxSystemTelemetry(string drmPath = "/sys/class/drm", stri
         }
     }
 
-    private static async Task<double?> GetCpuTemperatureAsync(CancellationToken cancellationToken)
+    private async Task<(long Total, long Idle)?> ReadCpuTimesAsync(CancellationToken cancellationToken)
     {
-        try
-        {
-            const string zoneDir = "/sys/class/thermal";
-            if (!Directory.Exists(zoneDir))
-            {
-                return null;
-            }
+        var procStat = await File.ReadAllTextAsync(procStatPath, cancellationToken).ConfigureAwait(false);
+        var parts = procStat.Split('\n').FirstOrDefault(l => l.StartsWith("cpu ", StringComparison.Ordinal))?
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts is null || parts.Length < 5) return null;
 
-            foreach (var zone in Directory.GetDirectories(zoneDir))
-            {
-                var tempFile = Path.Combine(zone, "temp");
-                if (File.Exists(tempFile))
-                {
-                    var temp = await File.ReadAllTextAsync(tempFile, cancellationToken).ConfigureAwait(false);
-                    if (double.TryParse(temp.Trim(), out var milliCelsius))
-                    {
-                        return milliCelsius / 1000.0;
-                    }
-                }
-            }
+        // user, nice, system, idle, iowait, irq, softirq, steal; guest time is already counted in user.
+        var times = parts.Skip(1).Take(8).Select(part => long.Parse(part, CultureInfo.InvariantCulture)).ToArray();
+        return (times.Sum(), times[3] + (times.Length > 4 ? times[4] : 0));
+    }
 
-            return null;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception ex)
+    private async Task<double?> GetCpuTemperatureAsync(CancellationToken cancellationToken)
+    {
+        // Only sensors known to belong to the CPU: other zones can be the chipset, Wi-Fi or a fixed placeholder.
+        return await ReadSensorAsync("hwmon", "name", "temp1_input",
+                name => name is "coretemp" or "k10temp" or "zenpower", cancellationToken).ConfigureAwait(false)
+            ?? await ReadSensorAsync("thermal", "type", "temp",
+                type => type == "x86_pkg_temp" || type.Contains("cpu", StringComparison.OrdinalIgnoreCase),
+                cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<double?> ReadSensorAsync(string sensorClass, string nameFile, string valueFile,
+        Func<string, bool> isCpu, CancellationToken cancellationToken)
+    {
+        var root = Path.Combine(sysClassPath, sensorClass);
+        if (!Directory.Exists(root)) return null;
+        foreach (var sensor in Directory.EnumerateDirectories(root).OrderBy(path => path, StringComparer.Ordinal))
         {
-            Debug.WriteLine("Error getting CPU temperature: " + ex.Message);
-            return null;
+            try
+            {
+                var namePath = Path.Combine(sensor, nameFile);
+                var valuePath = Path.Combine(sensor, valueFile);
+                if (!File.Exists(namePath) || !File.Exists(valuePath) ||
+                    !isCpu((await File.ReadAllTextAsync(namePath, cancellationToken).ConfigureAwait(false)).Trim())) continue;
+                var value = ParseNumber(await File.ReadAllTextAsync(valuePath, cancellationToken).ConfigureAwait(false));
+                if (value.HasValue) return value / 1000.0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Debug.WriteLine($"Unable to read CPU temperature: {ex.Message}");
+            }
         }
+        return null;
     }
 
     private async Task<IReadOnlyList<DrmGpu>> GetDrmGpusAsync(CancellationToken cancellationToken)

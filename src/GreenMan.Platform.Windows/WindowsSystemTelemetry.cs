@@ -10,6 +10,7 @@ public sealed class WindowsSystemTelemetry : ISystemTelemetry
 {
     private static readonly TimeSpan NvidiaSmiTimeout = TimeSpan.FromSeconds(10);
     private readonly Func<IReadOnlyList<string>, CancellationToken, Task<string?>> _runNvidiaSmiAsync;
+    private PerformanceCounter? _cpuCounter;
 
     public WindowsSystemTelemetry(
         Func<IReadOnlyList<string>, CancellationToken, Task<string?>>? runNvidiaSmiAsync = null)
@@ -61,7 +62,7 @@ public sealed class WindowsSystemTelemetry : ISystemTelemetry
 
     public async Task<SystemMetricsSnapshot> GetSnapshotAsync(CancellationToken cancellationToken = default)
     {
-        var cpuUsage = GetCpuUsage();
+        var cpuUsage = await GetCpuUsageAsync(cancellationToken).ConfigureAwait(false);
         var selectedGpuId = SelectedGpuId;
         var devices = await ListGpusAsync(cancellationToken).ConfigureAwait(false);
         var selectedDevice = selectedGpuId is null
@@ -96,7 +97,7 @@ public sealed class WindowsSystemTelemetry : ISystemTelemetry
             DateTimeOffset.UtcNow);
     }
 
-    private static double GetCpuUsage()
+    private async Task<double> GetCpuUsageAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -105,9 +106,17 @@ public sealed class WindowsSystemTelemetry : ISystemTelemetry
                 return 0.0;
             }
 
-            using var counter = new PerformanceCounter("Processor", "% Processor Time", "_Total");
-            return counter.NextValue();
+            // A counter measures since its previous reading, and its first reading is always zero.
+            if (_cpuCounter is null)
+            {
+                _cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total");
+                _cpuCounter.NextValue();
+                await Task.Delay(200, cancellationToken).ConfigureAwait(false);
+            }
+
+            return _cpuCounter.NextValue();
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             Debug.WriteLine("Error getting CPU usage: " + ex.Message);

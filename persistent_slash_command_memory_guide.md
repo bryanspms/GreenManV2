@@ -1,5 +1,18 @@
 # Persistent Slash-Command Memory Guide
 
+## How Green Man implements it
+
+* **Commands:** `/remember <fact>`, `/memories` and `/forget <number or keyword>`. Typed input that starts with `/` is handled locally and never sent to the model, including unknown commands. Typing `/` shows suggestions.
+* **Storage:** [`PersistentMemoryStore`](src/GreenMan.Desktop/PersistentMemoryStore.cs) keeps a JSON array of strings in `memories.json`, in the `GreenManV2` local application data directory. Writes are atomic, and a lock file guards access: if another instance holds the lock, the operation reports an error. The file is not encrypted.
+* **`/forget`:** an all-digit argument removes that position in the list; anything else removes every entry containing the text, ignoring case.
+* **Injection:** memories are added to the system message of each chat and assistant request, including requests to cloud models, as context rather than higher-priority instructions. If the file cannot be read, the request is not sent.
+
+See the [README](README.md#persistent-memories) for use and privacy notes.
+
+The rest of this document explains the general technique. Its Python code is an illustration only, not part of Green Man.
+
+---
+
 Building persistent slash-command memory directly into your own assistant comes down to a simple **four-step loop** that runs in your application code, completely separate from the LLM.
 
 ---

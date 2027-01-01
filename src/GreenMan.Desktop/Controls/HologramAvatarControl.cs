@@ -42,7 +42,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
     private string? _renderError;
     private TimeSpan _waiting;
     private TimeSpan _previous;
-    private float _jaw, _funnel, _energy, _gaze;
+    private float _jaw, _funnel, _energy, _gaze, _zoom;
     private bool _initialized;
 
     public HologramAvatarControl()
@@ -119,6 +119,8 @@ public sealed class HologramAvatarControl : OpenGlControlBase
         _funnel += (Clamp(lipSync.MouthFunnel) - _funnel) * blend;
         _energy += (Clamp(lipSync.Energy) - _energy) * blend;
         _gaze += ((IsPondering ? 1 : 0) - _gaze) * blend;
+        // Slower than the mouth so the head glides in and out.
+        _zoom += ((State == AvatarState.Speaking ? 1 : 0) - _zoom) * (float)(1 - Math.Exp(-dt * 4));
         _thinking.Update(TimeSpan.FromSeconds(dt), IsPondering);
         RequestNextFrameRendering();
     }
@@ -150,7 +152,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
             var height = Math.Max(1, (int)(Bounds.Height * scale));
             var state = State switch { AvatarState.Listening => 1f, AvatarState.Thinking => 2f, AvatarState.Speaking => 3f, _ => 0f };
             _renderer.Render(gl, fb, width, height, (float)_clock.Elapsed.TotalSeconds, state, _jaw, _funnel, _energy,
-                _idleAnimation.Progress, LowQuality, IsWaitingForModelOutput, _gaze, _thinking.Glance, _thinking.Furrow, IsCameraActive);
+                _idleAnimation.Progress, LowQuality, IsWaitingForModelOutput, _gaze, _thinking.Glance, _thinking.LeftBrow, _thinking.RightBrow, IsCameraActive, _zoom);
         }
         catch (Exception ex)
         {

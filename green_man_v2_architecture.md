@@ -1,98 +1,83 @@
-# Green Man v2 — Software Architecture Document
+# Green Man v2 — Software Architecture
 
-**Version:** 2.1.0-draft  
-**Status:** Architectural Blueprint  
-**Target Platforms:** Linux (Ubuntu / X11 & Wayland), Windows (10/11)  
-**Primary Stack:** C#, .NET 10, Avalonia UI (MVVM), Hybrid LLM Backends (Local Ollama / `llama-server` + Cloud OpenAI-Compatible / Gemini / Anthropic APIs)
+**Describes:** the code as built  
+**Target platforms:** Linux (Ubuntu / GNOME, X11 or XWayland), Windows 10/11  
+**Stack:** C#, .NET 10, Avalonia 11, local Ollama and OpenAI-compatible cloud APIs
 
----
-
-## 1. Executive Summary
-
-**Green Man v2** is the production-ready evolution of the original Python/Tkinter desktop AI assistant prototype. Unlike v1, which was strictly local-only, **v2 is a hybrid, full-capability agentic desktop assistant**. It can seamlessly switch between local models (Ollama, `llama.cpp`) and cloud APIs (OpenAI, Gemini, Anthropic, OpenRouter), and is equipped with a unified **Tool Execution Engine** to interact with the desktop, query and browse the web, read and write files, and execute system commands—all governed by configurable user approval policies.
-
-### Architectural Goals
-1. **Cross-Platform Parity:** Single UI and core codebase targeting both **Linux** and **Windows** with identical visual rendering via Skia.
-2. **Hybrid Local + Cloud AI:** First-class support for both local inference engines (`127.0.0.1`) and remote cloud providers via a unified `ILLMProvider` abstraction and encrypted API key storage.
-3. **Full Agentic Tooling (Web, Files, Desktop, Shell):** Standardized tool registry enabling the model to query the web, fetch webpages, read/write/edit files, manage OS windows, and run shell commands.
-4. **Clean, Non-Intrusive UX:** Replace prototype-era novelty animations with a crisp, minimalist desktop workspace and system-tray utility.
-5. **Strict OS Isolation:** Decouple all platform-specific APIs (GNOME Shell DBus, Wayland/X11, Win32 P/Invoke) behind shared interfaces in `GreenMan.Core`.
-6. **Approved Action Fine-Tuning Pipeline:** Preserve the **Approved Actions JSONL dataset pipeline** so user-verified actions from either local or cloud models can be used to fine-tune local models.
-7. **Extensible Daemon Readiness:** Structure `GreenMan.Core` so future clients (such as a **VS Code Extension**) can connect to the same backend over IPC without duplicating business logic.
+Related documents: [README](README.md) (setup and use) and [implementation plan](green_man_v2_implementation_plan.md) (delivery status).
 
 ---
 
-## 2. High-Level System Architecture
+## 1. Overview
 
-Green Man v2 uses a **Layered Clean Architecture** combined with **MVVM** for the desktop client and a pluggable **Tool Execution Engine** for agentic capabilities.
+Green Man v2 is a desktop AI assistant. It streams chat from a local or cloud model and, in **Assistant** mode, runs a bounded tool loop over files, the shell, the web, desktop windows, the screen and the camera, with an approval step for sensitive actions. It also has local speech input and output, webcam-based visual conversation and an animated avatar.
+
+Design rules:
+
+* One desktop UI and one core library for Linux and Windows.
+* Models are reached through the `ILlmProvider` interface, and routed by a `local:` or `cloud:` model ID prefix.
+* Operating-system APIs live in the platform projects, behind interfaces declared in `GreenMan.Core`. Some portable services, such as whisper transcription, file tools and web search, are implemented in Core itself.
+* Windows are plain AXAML/code-behind or code-only. `MainViewModel` is the composition root and constructs the platform services for the current OS; there is no dependency injection container.
+
+---
+
+## 2. High-level architecture
 
 ```mermaid
 flowchart TB
-    subgraph Clients["User & External Clients"]
-        UI["GreenMan.Desktop\n(Avalonia UI / MVVM)"]
-        Tray["System Tray\nQuick Actions"]
-        VSCode["VS Code Extension\n(Future Companion Client)"]
+    subgraph Desktop["GreenMan.Desktop"]
+        Windows["MainWindow / AvatarWindow / CameraPreviewWindow"]
+        VM["MainViewModel<br/>(composition root, approvals, audio, video)"]
+        Stores["Settings, conversation history<br/>and memory files"]
     end
 
-    subgraph Core["GreenMan.Core (Platform-Agnostic Domain)"]
-        Orchestrator["Assistant Orchestrator\n(Agent Loop, Context, Permission Gate)"]
-        LLMRouter["ILLMProvider Router\n(Local Ollama / Cloud APIs)"]
-        Tools["Tool Registry & Executor\n(Web, File I/O, Shell, Desktop)"]
-        Dataset["Approved Action Recorder\n(JSONL Exporter & Sanitizer)"]
-        Settings["Config & Encrypted Secret Store"]
-        IPC["Local IPC / Loopback API\n(Named Pipes / Unix Socket)"]
+    subgraph Core["GreenMan.Core"]
+        Router["ProviderRouter"]
+        Orch["AssistantOrchestrator"]
+        Tools["CompositeToolExecutor<br/>(files, shell, web, window, screen, camera)"]
+        Recorder["ApprovedActionRecorder<br/>+ PiiScrubber"]
+        Services["Documents, whisper transcription,<br/>lip sync, camera session"]
+        Interfaces["Platform interfaces"]
     end
 
-    subgraph Abstractions["OS & Network Capability Interfaces"]
-        IWM["IWindowManager"]
-        IFS["IFileSystemTool"]
-        IWeb["IWebSearchService"]
-        IShell["IShellExecutor"]
-        IAudio["ITTS / ISTT Services"]
-        ITelemetry["ISystemTelemetryService"]
+    subgraph Platforms["GreenMan.Platform.Linux / .Windows"]
+        OS["Windows, telemetry, secrets, screen,<br/>microphone, speech, camera"]
     end
 
-    subgraph Platforms["Platform Implementations"]
-        Linux["GreenMan.Platform.Linux\n(DBus / GNOME Shell / X11 / Wayland)"]
-        Win["GreenMan.Platform.Windows\n(Win32 P/Invoke / user32.dll)"]
+    subgraph AI["Model servers"]
+        Ollama["Ollama (local)"]
+        Cloud["OpenAI-compatible API"]
     end
 
-    subgraph Inference["Hybrid AI Backends"]
-        Local["Local Servers\n(Ollama / llama-server)"]
-        Cloud["Cloud APIs\n(OpenAI / Gemini / Anthropic / Custom)"]
-    end
+    Brave["Brave Search / public web"]
 
-    UI --> Orchestrator
-    Tray --> Orchestrator
-    VSCode -.-> IPC
-    IPC --> Orchestrator
-
-    Orchestrator --> LLMRouter
-    Orchestrator --> Tools
-    Orchestrator --> Dataset
-    Orchestrator --> Settings
-
-    Tools --> Abstractions
-    Abstractions --> Linux
-    Abstractions --> Win
-
-    LLMRouter --> Local
-    LLMRouter --> Cloud
+    Windows --> VM
+    VM --> Stores
+    VM --> Router
+    VM --> Orch
+    VM --> Services
+    Orch --> Router
+    Orch --> Tools
+    Orch --> Recorder
+    Tools --> Interfaces
+    Tools --> Brave
+    Services --> Interfaces
+    Interfaces -. implemented by .-> OS
+    Router --> Ollama
+    Router --> Cloud
 ```
 
 ---
 
-## 3. Solution Structure & Project Dependencies
-
-The `.NET 10` solution enforces compile-time architectural boundaries. `GreenMan.Core` never takes a dependency on UI frameworks or OS-specific packages.
+## 3. Solution structure
 
 ```mermaid
 flowchart LR
-    Desktop["GreenMan.Desktop\n(Avalonia UI, App Host)"]
-    Linux["GreenMan.Platform.Linux\n(Tmds.DBus, Linux Native)"]
-    Windows["GreenMan.Platform.Windows\n(CsWin32 / P/Invoke)"]
-    Core["GreenMan.Core\n(Domain, AI, Tools, JSONL)"]
-    Tests["GreenMan.Tests\n(xUnit, NSubstitute)"]
+    Desktop["GreenMan.Desktop<br/>(Avalonia app)"]
+    Linux["GreenMan.Platform.Linux<br/>(Tmds.DBus)"]
+    Windows["GreenMan.Platform.Windows<br/>(NAudio, System.Speech, FlashCap, SkiaSharp)"]
+    Core["GreenMan.Core<br/>(AI, tools, documents, audio, video)"]
+    Tests["GreenMan.Core.Tests<br/>(xUnit, Avalonia.Headless)"]
 
     Desktop --> Core
     Desktop --> Linux
@@ -100,140 +85,167 @@ flowchart LR
     Linux --> Core
     Windows --> Core
     Tests --> Core
+    Tests --> Desktop
 ```
-
-### Repository Layout
 
 ```text
-GreenMan.v2/
+GreenManV2/
 ├── GreenMan.sln
-├── Architecture.md
-├── Implementation.md
+├── README.md
 ├── src/
 │   ├── GreenMan.Core/
-│   │   ├── Abstractions/          # ILLMProvider, IWindowManager, IWebSearchService, IFileSystemTool, IShellExecutor
-│   │   ├── AI/                    # OllamaProvider, OpenAICompatibleProvider, ProviderRouter, ToolParser
-│   │   ├── Tools/                 # WebSearchTool, WebFetchTool, FileReadWriteTool, WindowTool, ShellTool
-│   │   ├── Dataset/               # ActionRecord, JsonlExporter, ApprovalWorkflow
-│   │   ├── Security/              # SecretStore (API Keys), PermissionPolicy, PiiScrubber
-│   │   ├── IPC/                   # Local socket/named-pipe host for future extensions
-│   │   ├── Models/                # ChatMessage, WindowInfo, ToolProposal, SystemSnapshot
-│   │   └── Orchestration/         # AssistantService (multi-step tool loop), ContextBuilder
-│   ├── GreenMan.Platform.Linux/
-│   │   ├── GnomeDBusWindowManager.cs
-│   │   ├── LinuxSystemTelemetryService.cs
-│   │   ├── LinuxSecretStore.cs    # libsecret / encrypted fallback
-│   │   └── WaylandScreenCapture.cs
+│   │   ├── AI/              # OllamaProvider, OpenAICompatibleProvider, ProviderRouter
+│   │   ├── Audio/           # Whisper transcription, pause detection, speech timing, lip sync
+│   │   ├── Documents/       # Attachment reading and prompt building
+│   │   ├── Interfaces/      # ILlmProvider, IWindowManager, ICameraCapture, ...
+│   │   ├── Models/          # Tool calls, permission mode, avatar state
+│   │   ├── Orchestration/   # Agent loop, tool executors, approved-action recorder
+│   │   ├── Security/        # PiiScrubber
+│   │   └── Video/           # Camera session, MJPEG splitting, visual-request detection
+│   ├── GreenMan.Platform.Linux/     # Includes gnome-extension/ (window bridge)
 │   ├── GreenMan.Platform.Windows/
-│   │   ├── Win32WindowManager.cs
-│   │   ├── WindowsSystemTelemetryService.cs
-│   │   ├── WindowsSecretStore.cs  # DPAPI / Credential Manager
-│   │   └── DxgiScreenCapture.cs
 │   └── GreenMan.Desktop/
-│       ├── Assets/                # Minimalist vector icons & theme resources
-│       ├── Styles/                # Clean Fluent/Minimalist Avalonia AXAML styles
-│       ├── ViewModels/            # MainViewModel, SettingsViewModel, ApprovalBarViewModel
-│       ├── Views/                 # MainWindow.axaml, SettingsView.axaml, TrayMenu
-│       ├── App.axaml
-│       └── Program.cs             # DI container, OS runtime detection
+│       ├── Controls/        # HologramAvatarControl
+│       ├── Rendering/       # PlasmaHeadRenderer (see its README)
+│       ├── Dictionaries/    # US English spell checking
+│       ├── MainWindow.axaml, MainViewModel*.cs, AvatarWindow.cs, CameraPreviewWindow.cs
+│       └── Program.cs       # Entry point and diagnostic command-line checks
 └── tests/
-    └── GreenMan.Tests/
-        ├── ProviderRouterTests.cs
-        ├── ToolExecutionTests.cs
-        ├── DatasetExportTests.cs
-        └── DocumentReaderTests.cs
+    └── GreenMan.Core.Tests/
 ```
 
 ---
 
-## 4. Hybrid AI Provider Layer
+## 4. Model providers
 
-Green Man v2 routes requests through a single `ILLMProvider` interface backed by a `ProviderRouter`:
-
-| Provider Type | Protocol / Transport | Use Case | Auth / Storage |
+| Source | Endpoints | Model IDs | Credentials |
 | :--- | :--- | :--- | :--- |
-| **Ollama (Local)** | `http://127.0.0.1:11434/api/*` | Zero-cost offline inference, vision (`qwen3-vl:4b-instruct`), fast local actions | None |
-| **`llama-server` (Local)** | OpenAI-compatible HTTP | Custom GGUF quantized models | Optional local token |
-| **Cloud OpenAI-Compatible** | HTTPS (`POST /v1/chat/completions`) | OpenAI, OpenRouter, Groq, or custom hosted endpoints | Encrypted OS Keyring (`ISecretStore`) |
-| **Cloud Gemini / Anthropic** | Native REST adapter (or OpenAI-compat shim) | Deep reasoning, large-context document synthesis, complex multi-step agents | Encrypted OS Keyring (`ISecretStore`) |
+| `OllamaProvider` (local) | `/api/tags`, `/api/chat` on `http://127.0.0.1:11434` | `local:<name>`, discovered from Ollama | None |
+| `OpenAICompatibleProvider` (cloud) | `/v1/models`, `/v1/chat/completions` on the configured base URL (default `https://api.openai.com`) | `cloud:<name>`, from a fixed list: `gpt-4o`, `gpt-4o-mini`, `gemini-2.5-pro`, `claude-3-7-sonnet` | API key in `ISecretStore` |
 
-The UI model dropdown groups models cleanly by source (`[Local] qwen3-vl:4b-instruct`, `[Cloud] gpt-4o`, `[Cloud] gemini-2.5-pro`, etc.).
+Limitations:
+
+* There are no native Gemini or Anthropic adapters. Those model names work only if the configured base URL is an OpenAI-compatible service that offers them.
+* `llama-server` has no separate local provider. It can be used by entering its address as the **Cloud API Base URL**; GreenMan then labels it **Cloud**, even though it may be on this machine.
+
+Responses report elapsed time, time to first token, token counts and generation speed (`ChatResponseMetrics`). The context-window budget defaults to 65536 tokens and can be set from 1024 to 4,000,000.
 
 ---
 
-## 5. Agentic Tooling & Platform Abstraction
+## 5. Assistant tools and permissions
 
-When **Assistant Mode** is active, the orchestrator supports a **multi-step agent loop** (model proposes tool calls -> permission check -> execute -> feed result back to model -> continue until final answer).
+**Chat** mode sends the conversation to the model without tools. **Assistant** mode runs `AssistantOrchestrator`, which allows at most 8 tool calls per prompt and truncates each tool result at 32768 characters. The user can press **Stop** at any time.
 
-### Tool Capability Matrix
+**Autopilot** mode runs the same loop and tools, but answers every approval itself and lists each approved action in the chat. The Approval column below does not prompt the user in this mode. Switching away from Autopilot during a run restores the prompts.
 
-| Category | Tool Name | Risk Tier | Linux / Windows Implementation |
-| :--- | :--- | :--- | :--- |
-| **Desktop Windowing** | `list_windows`, `get_active_window` | Read-Only (Auto-Allow) | GNOME Shell DBus / Win32 `EnumWindows` |
-| **Desktop Control** | `focus_window`, `move_window`, `close_window` | Mutating (Approve) | GNOME Shell DBus / Win32 `SetForegroundWindow`, `MoveWindow` |
-| **Web Access** | `web_search`, `fetch_webpage` | Network (Configurable) | Search API (Tavily/Brave/SearXNG) + `HttpClient` HTML-to-Markdown extractor |
-| **File Reading** | `read_file`, `list_directory`, `search_files` | Read-Only (Auto-Allow) | Sandboxed to workspace by default (user can approve outside paths) |
-| **File Writing** | `write_file`, `patch_file`, `delete_file` | Mutating (Approve) | Atomic write with inline diff preview before approval |
-| **System / Shell** | `run_shell_command` | High-Risk (Always Approve) | `/bin/bash -c` (Linux) / `pwsh` or `cmd.exe` (Windows) with timeout & output cap |
-| **Vision / Screen** | `capture_screen` | Read-Only (Approve) | `xdg-desktop-portal` / PipeWire (Linux) & Win32/WGC (Windows) |
+| Tools | Approval | Implementation |
+| :--- | :--- | :--- |
+| `read_file`, `list_directory`, `search_files` | Automatic inside the workspace | Paths through symbolic links are rejected; text limited to 256 KiB |
+| `write_file`, `patch_file` | Strict: always. Workspace-Auto: only outside the workspace | Diff preview before approval |
+| `delete_file` | Always | Limited to 20 MiB |
+| `run_shell_command` | Always | `/bin/bash` or `cmd.exe`; 30 s default, 120 s maximum; capped output |
+| `web_search`, `fetch_webpage` | Always | Brave Search API; public HTTP(S) pages only, no redirects, 256 KiB, 15 s |
+| `list_windows`, `get_active_window` | Automatic | GNOME Shell extension over D-Bus, or Win32 |
+| `focus_window`, `move_window`, `close_window` | Always | As above |
+| `capture_screen` | Always | `xdg-desktop-portal`, or Windows GDI |
+| `capture_camera_frame` | Only when video is off | The selected camera |
 
----
+The permission profiles are **Strict** (default) and **Workspace-Auto**. Outside-workspace changes ask once to read the target for the preview, then again to make the change.
 
-## 6. Agent Execution & Approved Action Pipeline
+### Agent loop
 
 ```mermaid
 sequenceDiagram
     actor User
-    participant UI as Avalonia UI
-    participant Orch as Assistant Orchestrator
-    participant LLM as ILLMProvider (Local or Cloud)
-    participant Tool as Tool Executor (Web/Files/OS/Shell)
-    participant Rec as JSONL Dataset Recorder
+    participant VM as MainViewModel
+    participant Orch as AssistantOrchestrator
+    participant LLM as ProviderRouter / model
+    participant Tool as CompositeToolExecutor
+    participant Rec as ApprovedActionRecorder
 
-    User->>UI: Prompt (e.g., "Search docs for X, save summary to notes.md, tile editor")
-    UI->>Orch: SubmitPromptAsync(prompt)
-    loop Agent Step Loop (max configurable turns)
-        Orch->>LLM: Send Messages + Tool Schemas
-        LLM-->>Orch: Proposed Tool Call(s)
-        alt Read-Only / Auto-Approved Tool
-            Orch->>Tool: ExecuteAsync(call)
-            Tool-->>Orch: Tool Result
-        else Mutating / High-Risk Tool
-            Orch->>UI: Display Inline Approval Bar (Command / Diff / Target)
-            User->>UI: Approve or Reject
-            opt Approved
-                Orch->>Tool: ExecuteAsync(call)
-                Tool-->>Orch: Tool Result
-                opt "Record Approved Actions" ON
-                    Orch->>Rec: Sanitize & Append to dataset.jsonl
-                end
-            end
+    User->>VM: Send prompt (Assistant mode)
+    VM->>Orch: RunAsync
+    loop Until the model answers (at most 8 tool calls)
+        Orch->>LLM: Messages + tool definitions
+        LLM-->>Orch: Streamed text and tool calls
+        Orch->>Tool: PrepareAsync(call)
+        alt Approval required
+            Orch->>VM: Show approval bar (target, diff)
+            User->>VM: Approve or Reject
+        end
+        opt Approved or automatic
+            Orch->>Tool: Execute
+            Tool-->>Orch: Result
+        end
+        opt Explicitly approved and Record is on
+            Orch->>Rec: Redact and append to dataset.jsonl
         end
     end
-    Orch-->>UI: Final Assistant Response + Elapsed Time
+    Orch-->>VM: Final response
 ```
 
 ---
 
-## 7. Security, Privacy & Permission Policies
+## 6. Voice, camera and avatar
 
-Because Green Man v2 can access the internet, read/write files, and run commands—and may send prompts to cloud providers—security is built into the core orchestrator:
+| Function | Linux | Windows |
+| :--- | :--- | :--- |
+| Recording | `arecord` | NAudio |
+| Transcription | Local `whisper-cli` | Local `whisper-cli` |
+| Speech output | Piper (with `aplay`) if a voice is selected, otherwise `espeak-ng` | `System.Speech` |
+| Camera | `gst-launch-1.0` with `v4l2src` | FlashCap (DirectShow) and SkiaSharp |
 
-* **Permission Profiles:**
-  * **Strict (Default):** Read-only tools auto-run; all writes, window mutations, and shell commands require explicit user approval.
-  * **Workspace-Auto:** Reads and edits inside the selected workspace folder auto-run; outside paths, deletes, and shell commands require approval.
-* **Cloud Data Indicator:** The header status dot clearly indicates **Local** (green) vs. **Cloud** (blue) so the user always knows when data leaves their machine.
-* **Encrypted API Key Storage:** Cloud API keys and search API keys are stored via OS keyring (`libsecret` on Linux, DPAPI/Credential Manager on Windows)—never in plain-text JSON.
-* **Secret & PII Redaction:** `PiiScrubber` runs before saving records to `dataset.jsonl` and before displaying or logging shell environments.
+**Mic** records once (up to 60 seconds) and puts the transcript in the prompt for review. **Video** opens a preview and listens hands-free: each sentence is sent automatically after a pause.
+
+```mermaid
+flowchart LR
+    Video["Video button"] --> Session["Camera session<br/>(live preview)"]
+    Video --> Listen["Hands-free microphone"]
+    Typed["Visual phrase in a typed prompt"] --> Session
+    Tool["capture_camera_frame tool"] --> Session
+    Listen --> Pause["SpeechPauseDetector"] --> Whisper["whisper-cli"] --> Send["Send prompt"]
+    Typed --> Send
+    Session --> Frame["Latest frame<br/>(max 1024 px wide, JPEG)"]
+    Frame --> Send
+    Send --> Model["Vision model"]
+```
+
+The frame is attached to the outgoing request only; it is not saved or resent with later messages. The camera stays on until **Video** is toggled off or the preview is closed.
+
+Transcription is always local, but the resulting text, and any camera frame, go to the selected model, which may be in the cloud.
+
+`AvatarWindow` hosts `HologramAvatarControl`, a procedural OpenGL head driven by the assistant's state and lip-sync frames from the speech service. See the [renderer notes](src/GreenMan.Desktop/Rendering/README.md).
 
 ---
 
-## 8. Packaging & Deployment
+## 7. Local data, security and privacy
+
+Files are kept in `GreenManV2` under the user's local application data directory:
+
+| File | Contents |
+| :--- | :--- |
+| `settings.json` | Preferences, including device, GPU and model selections. No API keys. |
+| `conversation.jsonl` | Conversation history |
+| `memories.json` | Facts saved with `/remember` |
+| `dataset.jsonl` | Explicitly approved actions, only when **Record** is on |
+
+* **API keys** use `ISecretStore`: `secret-tool` (libsecret) on Linux and DPAPI on Windows. If libsecret is unavailable on Linux, keys are held in memory only and are lost on exit.
+* **Cloud indicator:** the header shows Local (green), Cloud (blue) or Offline (red), based on the selected model's provider.
+* **Redaction:** `PiiScrubber` removes private keys, bearer tokens, secret assignments and email addresses from records before they are saved. It is best-effort and does not apply to conversation history, the screen or camera images.
+* **Approvals** do not stop other processes from changing files at the same time.
+
+---
+
+## 8. Build and publish
 
 ```bash
+dotnet test GreenMan.sln
+
 # Linux self-contained single-file publish
 dotnet publish src/GreenMan.Desktop -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true
 
-# Windows self-contained single-file publish
+# Windows self-contained single-file publish (also works as a cross-publish from Linux)
 dotnet publish src/GreenMan.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
 ```
+
+The output folder also contains native libraries, dictionaries and the GNOME extension; distribute the whole folder. The Windows implementations compile but have not been runtime-tested on Windows.

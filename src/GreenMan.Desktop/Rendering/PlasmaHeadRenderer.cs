@@ -12,7 +12,7 @@ internal sealed class PlasmaHeadRenderer
     private const int Framebuffer = 0x8D40, ColorBufferBit = 0x4000, Triangles = 4;
     private int _program, _buffer, _vao;
     private readonly bool _hasVao;
-    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze, _glance, _furrow, _camera;
+    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze, _glance, _leftBrow, _rightBrow, _camera, _zoom;
 
     public PlasmaHeadRenderer(GlInterface gl)
     {
@@ -59,8 +59,10 @@ internal sealed class PlasmaHeadRenderer
             _waitingForOutput = Uniform(gl, "waitingForOutput");
             _gaze = Uniform(gl, "gaze");
             _glance = Uniform(gl, "glance");
-            _furrow = Uniform(gl, "furrow");
+            _leftBrow = Uniform(gl, "leftBrow");
+            _rightBrow = Uniform(gl, "rightBrow");
             _camera = Uniform(gl, "cameraOn");
+            _zoom = Uniform(gl, "zoom");
         }
         catch { Dispose(gl); throw; }
         finally { if (vs != 0) gl.DeleteShader(vs); if (fs != 0) gl.DeleteShader(fs); }
@@ -79,7 +81,7 @@ internal sealed class PlasmaHeadRenderer
     private int Uniform(GlInterface gl, string name) => gl.GetUniformLocationString(_program, name);
 
     public void Render(GlInterface gl, int framebuffer, int width, int height, float time, float state,
-        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze, float glance, float furrow, bool cameraOn)
+        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze, float glance, float leftBrow, float rightBrow, bool cameraOn, float zoom)
     {
         gl.BindFramebuffer(Framebuffer, framebuffer);
         gl.Viewport(0, 0, width, height);
@@ -96,8 +98,10 @@ internal sealed class PlasmaHeadRenderer
         gl.Uniform1f(_waitingForOutput, waitingForOutput ? 1 : 0);
         gl.Uniform1f(_gaze, gaze);
         gl.Uniform1f(_glance, glance);
-        gl.Uniform1f(_furrow, furrow);
+        gl.Uniform1f(_leftBrow, leftBrow);
+        gl.Uniform1f(_rightBrow, rightBrow);
         gl.Uniform1f(_camera, cameraOn ? 1 : 0);
+        gl.Uniform1f(_zoom, zoom);
         if (_hasVao) gl.BindVertexArray(_vao);
         gl.BindBuffer(ArrayBuffer, _buffer);
         gl.EnableVertexAttribArray(0);
@@ -113,7 +117,7 @@ internal sealed class PlasmaHeadRenderer
     }
 
     private const string Fragment = @"
-uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze, glance, furrow, cameraOn;
+uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze, glance, leftBrow, rightBrow, cameraOn, zoom;
 float ellipsoid(vec3 p, vec3 r) {
     float k0=length(p/r), k1=length(p/(r*r));
     return k0*(k0-1.0)/max(k1,0.0001);
@@ -132,11 +136,17 @@ float blinkAmount() {
     float phase=mod(time+1.2,5.4);
     return smoothstep(4.65,4.76,phase)*(1.0-smoothstep(4.88,5.05,phase));
 }
-// How far a scrunch pulls the brow down: most at the inner ends, none away from the brows.
-float browDrop(vec3 p) {
-    float ax=abs(p.x);
-    return furrow*0.045*(1.0-smoothstep(0.08,0.48,ax))
-           *(1.0-smoothstep(0.08,0.24,abs(p.y-0.37)))*step(0.0,p.z);
+// The brow on this side of the face, blended across the middle to avoid a seam.
+float browAt(float x) { return mix(leftBrow,rightBrow,smoothstep(-0.06,0.06,x)); }
+// Vertical brow movement: a raise lifts the middle of the brow, a scrunch pulls down the inner end.
+float browLift(float x) {
+    float ax=abs(x), brow=browAt(x);
+    return max(brow,0.0)*0.075*smoothstep(0.02,0.18,ax)*(1.0-smoothstep(0.40,0.56,ax))
+           -max(-brow,0.0)*0.045*(1.0-smoothstep(0.08,0.48,ax));
+}
+// How far the skin around the brows has moved, for the wire grid.
+float browShift(vec3 p) {
+    return browLift(p.x)*(1.0-smoothstep(0.08,0.24,abs(p.y-0.37)))*step(0.0,p.z);
 }
 // All features are volumetric: skull, cheeks, brows, nose, jaw, mouth cavity and eyes.
 float face(vec3 p) {
@@ -145,8 +155,8 @@ float face(vec3 p) {
     float lower=ellipsoid(p-vec3(0,-0.47-jaw*0.16,0.08),vec3(0.51,0.43,0.48));
     head=smin(head,lower,0.18);
     head=smin(head,ellipsoid(vec3(ax-0.39,p.y+0.11,p.z-0.38),vec3(0.21,0.23,0.19)),0.13);
-    float knit=furrow*0.045*(1.0-smoothstep(0.08,0.48,ax));
-    head=smin(head,ellipsoid(vec3(ax-0.31+furrow*0.025,p.y-0.37+knit,p.z-0.43-furrow*0.025),
+    float knit=max(-browAt(p.x),0.0);
+    head=smin(head,ellipsoid(vec3(ax-0.31+knit*0.025,p.y-0.37-browLift(p.x),p.z-0.43-knit*0.025),
                              vec3(0.26,0.105,0.15)),0.09);
     head=smin(head,ellipsoid(p-vec3(0,0.10,0.53),vec3(0.115,0.33,0.19)),0.10);
     head=smin(head,ellipsoid(p-vec3(0,-0.12,0.66),vec3(0.17,0.115,0.14)),0.09);
@@ -177,7 +187,7 @@ float gridLine(float coordinate) {
 float wireGrid(vec3 p, vec3 normal) {
     // Follow the moving jaw and blend the front and side projections across the face.
     p.y+=jaw*0.16*(1.0-smoothstep(-0.55,-0.25,p.y));
-    p.y+=browDrop(p);
+    p.y-=browShift(p);
     float horizontal=gridLine(p.y);
     float front=max(gridLine(p.x),0.65*gridLine(p.x+p.y));
     float side=max(gridLine(p.z),0.65*gridLine(p.z+p.y));
@@ -188,7 +198,8 @@ void main() {
     // Fit the head to the shorter dimension, preserving margins at any aspect ratio.
     vec2 uv=(2.0*gl_FragCoord.xy-vec2(width,height))/min(width,height);
     vec3 ro=vec3(0.0,0.02,3.8);
-    vec3 rd=normalize(vec3(uv*1.08,-2.5));
+    // Zoom narrows the view of the head only; the background flames stay put.
+    vec3 rd=normalize(vec3(uv*1.08/(1.0+0.15*zoom),-2.5));
     float turn=smoothstep(0.0,0.65,idle);
     float pool=smoothstep(0.65,1.0,idle);
     float angle=(1.0-turn)*(0.12*sin(time*0.45)+(state>1.5 && state<2.5 ? 0.14*sin(time*0.7) : 0.0))
@@ -238,14 +249,16 @@ void main() {
                               (p.y+0.42+jaw*0.065)/(0.022+jaw*0.105))));
         if(p.z>0.0 && p.z<0.50) col*=1.0-0.90*mouthInside;
         if(p.z>0.0 && material<0.5) {
-            // A scrunch lights a slanted line under each brow and two creases between them.
+            // A moving brow lights a line under it; a scrunch also creases the middle.
             float ax=abs(p.x);
-            float browY=0.375+0.10*(ax-0.08)-0.025*furrow*(1.0-smoothstep(0.08,0.40,ax));
+            float raised=max(browAt(p.x),0.0), knit=max(-browAt(p.x),0.0);
+            float browY=0.375+0.10*(ax-0.08)-0.025*knit*(1.0-smoothstep(0.08,0.40,ax))
+                        +max(browLift(p.x),0.0);
             float brow=(1.0-smoothstep(0.008,0.026,abs(p.y-browY)))
                        *smoothstep(0.07,0.11,ax)*(1.0-smoothstep(0.34,0.48,ax));
             float crease=(1.0-smoothstep(0.006,0.018,abs(ax-0.045-0.15*(p.y-0.34))))
                          *smoothstep(0.27,0.32,p.y)*(1.0-smoothstep(0.42,0.49,p.y));
-            col+=vec3(0.055,0.50,0.10)*furrow*max(brow,crease);
+            col+=vec3(0.055,0.50,0.10)*max(brow*max(raised,knit),crease*knit);
         }
         if(material>0.5) {
             // Pupils move up and toward screen left while pondering.

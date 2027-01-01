@@ -37,6 +37,10 @@
             <Setter Property="Background" Value="#D92D20" />
             <Setter Property="Foreground" Value="#FFFFFF" />
         </Style>
+        <Style Selector="Button.active /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#15803D" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+        </Style>
     </Window.Styles>
     <Grid RowDefinitions="64,* ,42">
         <Border Grid.Row="0" BorderThickness="0,0,0,1"
@@ -53,8 +57,13 @@
                         BorderThickness="1"
                         BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
                     <StackPanel Orientation="Horizontal">
-                        <Button x:Name="ChatModeButton" Height="36" Padding="12,6" Content="Chat" />
-                        <Button x:Name="AssistantModeButton" Height="36" Padding="12,6" Content="Assistant" />
+                        <Button x:Name="ChatModeButton" Height="36" Padding="12,6" Content="Chat"
+                                Classes.active="{Binding IsChatMode}" />
+                        <Button x:Name="AssistantModeButton" Height="36" Padding="12,6" Content="Assistant"
+                                Classes.active="{Binding IsAssistantMode}" />
+                        <Button x:Name="AutopilotModeButton" Height="36" Padding="12,6" Content="Autopilot"
+                                Classes.active="{Binding IsAutopilotMode}"
+                                ToolTip.Tip="Like Assistant, but runs every tool action without asking" />
                     </StackPanel>
                 </Border>
 
