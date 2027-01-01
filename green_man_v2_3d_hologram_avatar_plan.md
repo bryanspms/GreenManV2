@@ -11,9 +11,11 @@
 
 ## Implementation status
 
-The application now provides an independent, resizable avatar window with a topmost request, a reduced-effects option, and visible graphics errors. The face is original procedural ray-marched geometry, not an authored GLB or ARKit morph-target model. It uses Avalonia's existing OpenGL bindings; Silk.NET, SharpGLTF, external assets, transparent compositing, and post-process bloom are not required or implemented. The window uses an opaque dark background.
+The application now provides an independent, resizable avatar window with a topmost request, a reduced-effects option, and visible graphics errors. The face is original procedural ray-marched geometry with a surface-following wire grid and subtle plasma, not an authored GLB or ARKit morph-target model. It uses Avalonia's existing OpenGL bindings; Silk.NET, SharpGLTF, external assets, transparent compositing, and post-process bloom are not required or implemented. The window uses an opaque dark background.
 
 The avatar follows assistant activity. Linux Piper playback provides an RMS-based mouth envelope timed from `aplay` process start; audio-server and device latency are not compensated. Windows System.Speech supplies visemes when available. Linux `espeak-ng` and unsupported WAV files explicitly fall back to speaking without synchronized mouth movement. No microphone or system audio is captured for animation.
+
+The avatar window also shows the spoken text in short subtitle segments. Windows highlights words from System.Speech progress events; Linux estimates word timing from the Piper WAV duration or the default espeak-ng speaking rate. Linux highlights are labeled approximate and may drift, especially with pauses or audio-device latency.
 
 Headless tests cover window properties, speech state and signal handling; offscreen OpenGL and shader validation exercise the renderer. These do not verify native window stacking, graphics-driver performance, audible synchronization, or Windows speech: those require testing on the target desktop. Always-on-top is a request and may be ignored by the compositor or superseded by secure or exclusive full-screen windows.
 

@@ -150,6 +150,11 @@ public sealed class OllamaProvider : ILlmProvider
                 {
                     if (calls.Count >= 128) throw new InvalidDataException("Too many streamed tool calls.");
                     calls.Add(ParseToolCall(call, calls.Count));
+                    if (firstToken is null)
+                    {
+                        firstToken = Stopwatch.GetElapsedTime(started);
+                        await onUpdate(new ChatStreamUpdate(ChatStreamKind.ToolCall, string.Empty)).ConfigureAwait(false);
+                    }
                 }
             }
             if (chunk.Done)

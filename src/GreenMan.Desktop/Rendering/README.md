@@ -6,6 +6,10 @@ Set/bind `State` (`AvatarState`) and `LipSync` (`AvatarLipSyncFrame`). Inputs ar
 clamped and smoothed. A zero/default lip-sync frame keeps the mouth closed even in
 Speaking state; this renderer does not invent or capture audio. Set `LowQuality` to
 reduce shader work. Rendering uses an opaque dark background.
+Set `IsWaitingForModelOutput` to highlight the pupils yellow while awaiting the
+first model output; this is not a direct model-loading signal.
+The `Listening` state turns the eyes bright red with a halo around them.
+Set `IsPondering` to ease the pupils up and toward screen left.
 
 Bind `RenderError` to a visible error overlay **above** the control. Avalonia 11's
 composition surface can cover the control's own fallback text after a context has
@@ -19,7 +23,12 @@ The repository has no licensed morphable GLB. Instead, the renderer uses origina
 procedural, ray-marched 3D signed-distance geometry with a skull, cheeks, brows,
 eye sockets, eyes, nose, jaw and mouth cavity. Jaw and mouth-funnel deformation
 are approximate, not ARKit blendshapes or a replacement for a quality authored
-head. The plasma, soft emission and rising wisps are shader-generated; there is no
-post-process bloom. Actual appearance and performance depend on the OpenGL driver
+head. A surface-following wire grid, subtle plasma, soft emission and rising wisps
+are shader-generated rather than a mesh; there is no post-process bloom. Actual
+appearance and performance depend on the OpenGL driver
 and must be validated on each target platform. OpenGL context creation, desktop GLSL
 1.20/1.50 or GLES GLSL 1.00, and composition GPU interop are required.
+
+After the configured idle delay, the head turns away before its rear surface blends
+into an animated plasma spiral. Mouse activity in either application window or a
+non-idle avatar state reverses the transition; mouse input outside the app is not monitored.

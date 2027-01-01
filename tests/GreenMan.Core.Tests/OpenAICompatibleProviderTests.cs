@@ -74,6 +74,28 @@ public sealed class OpenAICompatibleProviderTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CompleteWithToolsStreaming_ReportsFirstToolCallAsOutput()
+    {
+        _handler = _ => (200, """
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{}"}}]}}]}
+
+            data: {"choices":[{"delta":{"content":"Next"}}]}
+
+            data: [DONE]
+
+
+            """);
+        var updates = new List<ChatStreamUpdate>();
+        var result = await new OpenAICompatibleProvider(BaseAddress).CompleteWithToolsStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "read")]),
+            [new ToolSpec("read_file", "Read", """{"type":"object"}""")],
+            update => { updates.Add(update); return Task.CompletedTask; });
+
+        Assert.Equal([ChatStreamKind.ToolCall, ChatStreamKind.Content], updates.Select(u => u.Kind));
+        Assert.Equal("read_file", Assert.Single(result.ToolCalls).Name);
+    }
+
+    [Fact]
     public async Task CompleteWithToolsStreaming_ReassemblesFragmentedCalls()
     {
         string? sent = null;

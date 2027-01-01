@@ -30,16 +30,45 @@ For local chat, install and start Ollama, download a model using `ollama pull <m
 ## Using the application
 
 - Enter a prompt and press **Enter** to send; **Shift+Enter** adds a newline. **Stop** cancels a running request.
+- The prompt checks spelling offline using American English. Right-click a marked word for suggestions; the context-menu key also offers suggestions at the caret.
 - Use **Workspace...** to choose a folder and **Attach files...** to add documents or images. Supported attachments include common text/code files, PDF, DOCX, PNG, JPEG, and WebP, up to 20 MiB each. Images require a vision-capable model. On Linux's Avalonia X11 backend, including XWayland, external file-manager drag-and-drop is unavailable; use **Attach files...** instead.
 - **Chat** sends messages to the selected model. **Assistant** can also request file, shell, web, window, and screen-capture tools. Tool use depends on model support.
 - **Strict** permissions require approval for changes; **Workspace-Auto** also allows edits within the selected workspace without approval. Shell commands, deletes, web requests, window changes, and outside-workspace access require approval. Review each request before approving it.
 - The status bar shows elapsed time, token speed when available, and available system telemetry.
 
+### Conversation history and context
+
+Green Man restores saved conversation text on startup, scrolls to the latest message, and includes the newest complete turns in later requests, including requests to cloud models. In **Settings**, adjust the conversation text budget (UTF-8 bytes, default 65,536). If older turns do not fit, the app reports how many messages were omitted; it never cuts a turn in half. If the current prompt and text attachments exceed the budget, increase it or shorten them.
+
+The budget measures conversation text, not model tokens. It excludes images, system instructions, tool calls and results, and space for the reply. Model limits vary; a provider may still truncate or reject a request. Configure the model backend's context window separately when appropriate.
+
+Use **Settings → Clear history...** and confirm to delete saved conversation history and start a new conversation. Other open instances retain their own in-memory conversations until closed.
+
+### Persistent memories
+
+Use `/remember <fact>` to save a fact, `/memories` to list saved facts, and `/forget <number or keyword>` to remove one listed number or all facts containing a case-insensitive keyword. Numbers are positions in the current list and can change after deletion. Slash commands must start at the first character; unknown commands are handled locally too. Attachments remain attached when a command is run.
+
+Type `/` in the prompt to see commands. Choose one with the mouse or arrow keys and Enter; `/forget` also shows matching saved memories. Choosing a memory fills the command without deleting it until you send it. Escape dismisses the suggestions. If the selected memory moves or changes before the command is sent, select it again.
+
+Memories survive restarts and are included in the system context for each chat or assistant request, including requests to cloud providers. They are separate from the conversation text budget and do not guarantee that a model will retain or follow them. The file `memories.json` is unencrypted in Green Man's local application data directory; on Linux newly created files are accessible only to the current user, while Windows access follows the directory permissions. Do not save secrets or sensitive information there.
+
+Clearing conversation history does not remove memories. Conversely, forgetting a memory does not remove any copies already present in conversation history or sent to a provider; use **Settings → Clear history...** to delete the local conversation history.
+
 ### Holographic avatar
 
-Click **Avatar** to open the green plasma face in a separate window. Move or resize it with the normal window controls; close it independently and click **Avatar** to reopen it. The window requests always-on-top without taking focus when opened. Window managers may ignore that request, and it cannot override secure desktops or exclusive full-screen applications.
+Click **Avatar** to open the green wireframe-like plasma face in a separate window. Move or resize it with the normal window controls; close it independently and click **Avatar** to reopen it. The window requests always-on-top without taking focus when opened. Window managers may ignore that request, and it cannot override secure desktops or exclusive full-screen applications.
 
 The face reflects listening, thinking, and speaking states. Piper speech on Linux provides approximate mouth movement from the generated audio; Windows System.Speech uses viseme events. Linux's default `espeak-ng` voice has no synchronized mouth animation. The window shows when lip sync is unavailable or approximate.
+
+The pupils glow yellow while waiting for the first model output, including a tool call, and return to normal afterward. This is an approximation of loading: it can also include network delays, queueing, or prompt processing, even when the model is already loaded.
+
+While the assistant is thinking, the avatar's pupils look up and to the left. They return to normal when he starts speaking; with auto-speak off, they return when the answer text appears.
+
+While speech plays, the avatar window shows subtitles with the current word highlighted. Windows uses speech-engine word events; Linux estimates word timing and labels it approximate, so highlighting can drift from the audio. Subtitles use the same cleaned text sent to the voice and disappear when playback stops.
+
+After 60 seconds idle, the avatar turns away and its head becomes swirling green plasma. Mouse activity over either Green Man window or avatar activity wakes it. Adjust the delay in **Settings → Avatar idle delay**; mouse activity outside Green Man is not monitored.
+
+Move the mouse over the avatar window to reveal **Voice speed**, then select 50%–200% of the normal rate. The selection is saved automatically and applies to the next spoken response, not speech already playing. Windows speech rates are approximate and depend on the voice.
 
 An OpenGL-capable graphical desktop is required. The background is opaque and dark, not transparent. Select **Reduced effects** in the avatar window if rendering is slow; close and reopen the window to retry after an OpenGL error. Rendering and window stacking depend on the graphics driver and desktop compositor; native Windows, X11, and Wayland behavior has not been verified in this development environment.
 
@@ -92,7 +121,7 @@ Microphone transcription needs **both** the `whisper-cli` executable **and** a c
 4. Open **Settings**. Set **whisper-cli executable** to `whisper-cli` if it is on `PATH`, or to its full path. Set **Whisper GGML model** to the full path of the downloaded `.bin` file, then click **Save**. Use an absolute path, not `~` or `%LOCALAPPDATA%`.
 5. On Linux, install `arecord` (provided by `alsa-utils` on Ubuntu) and configure an ALSA input device. On Windows, recording uses NAudio and a working microphone.
 
-Click **Mic** to record, then **Stop mic** to transcribe. Recording stops automatically after 60 seconds. While transcription is running, the button cancels it. The recognized text is inserted into the prompt; it is not sent until you submit the prompt.
+Click **Mic** to record, then **Stop mic** to transcribe. While recording, the button is red and the avatar's eyes glow bright red; both return to normal when recording stops. Recording stops automatically after 60 seconds. While transcription is running, the button cancels it. The recognized text is inserted into the prompt; it is not sent until you submit the prompt.
 
 If you see **“Configure an existing whisper.cpp GGML model in Settings”**, check the *model* field separately from the executable field and confirm that the `.bin` file exists and is readable.
 
@@ -102,6 +131,7 @@ If you see **“Configure an existing whisper.cpp GGML model in Settings”**, c
 - In **Settings → Piper voice**, select a discovered local voice, use **Browse...**, or enter the model path. **Refresh voices** updates the list. Green Man searches the current directory, the configured model's directory, and `~/.local/share/piper/voices` (or `$XDG_DATA_HOME/piper/voices`) and its subdirectories. Select **System default** to return to `espeak-ng`.
 - On Windows, speech output uses installed Windows System.Speech voices; the Piper setting applies to Linux.
 - Use **Speak** on an assistant response, or enable **Auto-Speak assistant replies** in Settings.
+- Speech omits common Markdown formatting and emoji; the displayed response and conversation history are unchanged.
 
 Check audio prerequisites without recording or playing sound:
 
@@ -116,6 +146,7 @@ This checks configured tools and files, not whether audio devices work. Linux re
 - Prompts, attachments, and approved tool results are sent to the selected model. Cloud endpoints receive this content remotely. Screenshots require approval and can contain sensitive information; they cannot be redacted before being sent to the selected model.
 - Microphone transcription runs locally. Temporary audio and transcripts are removed after normal completion, failure, or cancellation; a crash or forced termination may leave temporary files behind. Speech output can be heard by others nearby.
 - The optional **Record** checkbox saves approved actions to `dataset.jsonl` in Green Man's local application data directory. Redaction is best-effort and may miss sensitive information.
+- Conversation messages and text document excerpts are automatically stored unencrypted in `conversation.jsonl` under the local application data directory and may be sent to cloud providers. Images, tool results, and thinking segments are not saved. On Linux, newly created history files are accessible only to the current user; on Windows, access follows the directory's permissions. Clearing history does not delete the separate action dataset.
 - Settings are stored in the user's local application data directory under `GreenManV2`. API keys use `secret-tool`/libsecret on Linux or DPAPI on Windows. If secure storage is unavailable or fails, keys may fall back to memory and not persist across restarts.
 
 ## Further documentation

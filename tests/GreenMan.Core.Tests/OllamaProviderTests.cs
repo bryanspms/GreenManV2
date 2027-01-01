@@ -81,6 +81,25 @@ public sealed class OllamaProviderTests : IAsyncLifetime
     public Task InitializeAsync() => Task.CompletedTask;
 
     [Fact]
+    public async Task CompleteWithToolsStreaming_ReportsFirstToolCallAsOutput()
+    {
+        _handler = _ => (200, """
+            {"message":{"tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a.txt"}}}]},"done":false}
+            {"message":{"content":"Next"},"done":false}
+            {"model":"test","done":true}
+
+            """);
+        var updates = new List<ChatStreamUpdate>();
+        var result = await new OllamaProvider(BaseAddress).CompleteWithToolsStreamingAsync(
+            new LlmRequest("test", [new ChatMessage("user", "read")]),
+            [new ToolSpec("read_file", "Read", """{"type":"object"}""")],
+            update => { updates.Add(update); return Task.CompletedTask; });
+
+        Assert.Equal([ChatStreamKind.ToolCall, ChatStreamKind.Content], updates.Select(u => u.Kind));
+        Assert.Equal("read_file", Assert.Single(result.ToolCalls).Name);
+    }
+
+    [Fact]
     public async Task CompleteWithToolsStreaming_CollectsThinkingAndToolCalls()
     {
         string? sent = null;

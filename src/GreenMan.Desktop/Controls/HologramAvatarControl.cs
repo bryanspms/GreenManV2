@@ -23,16 +23,23 @@ public sealed class HologramAvatarControl : OpenGlControlBase
         AvaloniaProperty.Register<HologramAvatarControl, AvatarLipSyncFrame>(nameof(LipSync));
     public static readonly StyledProperty<bool> LowQualityProperty =
         AvaloniaProperty.Register<HologramAvatarControl, bool>(nameof(LowQuality));
+    public static readonly StyledProperty<int> IdleDelaySecondsProperty =
+        AvaloniaProperty.Register<HologramAvatarControl, int>(nameof(IdleDelaySeconds), 60);
+    public static readonly StyledProperty<bool> IsWaitingForModelOutputProperty =
+        AvaloniaProperty.Register<HologramAvatarControl, bool>(nameof(IsWaitingForModelOutput));
+    public static readonly StyledProperty<bool> IsPonderingProperty =
+        AvaloniaProperty.Register<HologramAvatarControl, bool>(nameof(IsPondering));
     public static readonly DirectProperty<HologramAvatarControl, string?> RenderErrorProperty =
         AvaloniaProperty.RegisterDirect<HologramAvatarControl, string?>(nameof(RenderError), o => o.RenderError);
 
     private readonly DispatcherTimer _timer;
     private readonly Stopwatch _clock = new();
+    private AvatarIdleAnimation _idleAnimation = new();
     private PlasmaHeadRenderer? _renderer;
     private string? _renderError;
     private TimeSpan _waiting;
     private TimeSpan _previous;
-    private float _jaw, _funnel, _energy;
+    private float _jaw, _funnel, _energy, _gaze;
     private bool _initialized;
 
     public HologramAvatarControl()
@@ -45,7 +52,18 @@ public sealed class HologramAvatarControl : OpenGlControlBase
     public AvatarState State { get => GetValue(StateProperty); set => SetValue(StateProperty, value); }
     public AvatarLipSyncFrame LipSync { get => GetValue(LipSyncProperty); set => SetValue(LipSyncProperty, value); }
     public bool LowQuality { get => GetValue(LowQualityProperty); set => SetValue(LowQualityProperty, value); }
+    public int IdleDelaySeconds { get => GetValue(IdleDelaySecondsProperty); set => SetValue(IdleDelaySecondsProperty, value); }
+    public bool IsWaitingForModelOutput { get => GetValue(IsWaitingForModelOutputProperty); set => SetValue(IsWaitingForModelOutputProperty, value); }
+    public bool IsPondering { get => GetValue(IsPonderingProperty); set => SetValue(IsPonderingProperty, value); }
     public string? RenderError { get => _renderError; private set => SetAndRaise(RenderErrorProperty, ref _renderError, value); }
+
+    public void RecordMouseActivity() => _idleAnimation.RecordActivity(_clock.Elapsed);
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == StateProperty) _idleAnimation.RecordActivity(_clock.Elapsed);
+    }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
@@ -54,6 +72,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
         _previous = TimeSpan.Zero;
         RenderError = null;
         _clock.Restart();
+        _idleAnimation = new AvatarIdleAnimation();
         base.OnAttachedToVisualTree(e);
         _timer.Start();
     }
@@ -70,6 +89,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
         var now = _clock.Elapsed;
         var dt = Math.Clamp((now - _previous).TotalSeconds, 0, 0.1);
         _previous = now;
+        _idleAnimation.Update(now, TimeSpan.FromSeconds(dt), State, TimeSpan.FromSeconds(Math.Clamp(IdleDelaySeconds, 1, 3600)));
         if (!IsEffectivelyVisible || Bounds.Width <= 0 || Bounds.Height <= 0 ||
             TopLevel.GetTopLevel(this) is Window { WindowState: WindowState.Minimized })
         {
@@ -92,6 +112,7 @@ public sealed class HologramAvatarControl : OpenGlControlBase
         _jaw += (Clamp(lipSync.JawOpen) - _jaw) * blend;
         _funnel += (Clamp(lipSync.MouthFunnel) - _funnel) * blend;
         _energy += (Clamp(lipSync.Energy) - _energy) * blend;
+        _gaze += ((IsPondering ? 1 : 0) - _gaze) * blend;
         RequestNextFrameRendering();
     }
 
@@ -121,7 +142,8 @@ public sealed class HologramAvatarControl : OpenGlControlBase
             var width = Math.Max(1, (int)(Bounds.Width * scale));
             var height = Math.Max(1, (int)(Bounds.Height * scale));
             var state = State switch { AvatarState.Listening => 1f, AvatarState.Thinking => 2f, AvatarState.Speaking => 3f, _ => 0f };
-            _renderer.Render(gl, fb, width, height, (float)_clock.Elapsed.TotalSeconds, state, _jaw, _funnel, _energy, LowQuality);
+            _renderer.Render(gl, fb, width, height, (float)_clock.Elapsed.TotalSeconds, state, _jaw, _funnel, _energy,
+                _idleAnimation.Progress, LowQuality, IsWaitingForModelOutput, _gaze);
         }
         catch (Exception ex)
         {

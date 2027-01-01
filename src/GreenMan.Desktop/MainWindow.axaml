@@ -32,6 +32,11 @@
         <Style Selector="SelectableTextBlock.response-text">
             <Setter Property="Foreground" Value="#FFFFFF" />
         </Style>
+        <!-- Targets the template so hover and press do not replace the red. -->
+        <Style Selector="Button.recording /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="#D92D20" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+        </Style>
     </Window.Styles>
     <Grid RowDefinitions="64,* ,42">
         <Border Grid.Row="0" BorderThickness="0,0,0,1"
@@ -98,7 +103,7 @@
 
             <Border Grid.Row="1" BorderThickness="0,1,0,0"
                     BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}">
-                <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto,Auto,Auto" Margin="24,12">
+                <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto" Margin="24,12">
                     <Border Grid.Row="0" Grid.ColumnSpan="3" IsVisible="{Binding IsApprovalVisible}"
                             BorderThickness="1" BorderBrush="Orange" CornerRadius="6" Padding="8" Margin="0,0,0,8">
                         <Grid ColumnDefinitions="*,Auto,Auto">
@@ -115,6 +120,7 @@
                                    ToolTip.Tip="{Binding WorkspaceLabel}" MaxWidth="250" VerticalAlignment="Center" />
                         <Button x:Name="AttachButton" Content="Attach files..." Margin="12,0,0,0" />
                         <Button x:Name="MicrophoneButton" Content="{Binding MicrophoneLabel}"
+                                Classes.recording="{Binding IsRecording}"
                                 IsEnabled="{Binding CanUseMicrophone}" Margin="12,0,0,0"
                                 ToolTip.Tip="Record locally, then transcribe into the prompt" />
                         <Button x:Name="AvatarButton" Content="Avatar" Margin="12,0,0,0"
@@ -144,7 +150,17 @@
                              AcceptsReturn="True"
                              TextWrapping="Wrap"
                              Watermark="Ask Green Man..."
+                             ToolTip.Tip="Memory commands: /remember &lt;fact&gt;, /memories, /forget &lt;number or keyword&gt;"
                              Text="{Binding Prompt, Mode=TwoWay}" />
+                    <Popup x:Name="SlashSuggestionPopup" Grid.Row="3" Grid.Column="0"
+                           Placement="Top" IsLightDismissEnabled="True" OverlayDismissEventPassThrough="True">
+                        <Border x:Name="SlashSuggestionBorder"
+                                Background="{DynamicResource SettingsPanelBackground}"
+                                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                                BorderThickness="1" CornerRadius="6">
+                            <ListBox x:Name="SlashSuggestionList" MaxHeight="240" />
+                        </Border>
+                    </Popup>
                     <Button x:Name="SendButton"
                             Grid.Row="3"
                             Grid.Column="1"
@@ -162,6 +178,10 @@
                             Margin="8,0,0,0"
                             Content="Stop"
                             IsVisible="{Binding IsSending}" />
+                    <StackPanel Grid.Row="4" Grid.ColumnSpan="3">
+                        <TextBlock Text="{Binding ContextStatus}" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding HistoryStatus}" TextWrapping="Wrap" />
+                    </StackPanel>
                 </Grid>
             </Border>
 
@@ -183,6 +203,23 @@
 
                     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
                         <StackPanel Spacing="6">
+                            <TextBlock Text="Conversation text budget (UTF-8 bytes)" />
+                            <NumericUpDown x:Name="ContextBudgetInput" Minimum="1024" Maximum="4000000"
+                                           Increment="1024" Value="{Binding ContextTextBudget, Mode=TwoWay}" />
+                            <TextBlock Text="Older complete turns are omitted when needed. This excludes images, tools, instructions, and reply tokens; the model may still truncate or reject the request."
+                                       TextWrapping="Wrap" Margin="0,0,0,8" />
+                            <TextBlock Text="Conversation text and document excerpts are saved locally without encryption and sent to the selected model, including cloud providers. Images are not saved."
+                                       TextWrapping="Wrap" />
+                            <TextBlock Text="Persistent memories are stored separately and also sent to the selected model. Clearing history does not remove them; use /memories and /forget."
+                                       TextWrapping="Wrap" />
+                            <Button x:Name="ClearHistoryButton" Content="Clear history..." IsEnabled="{Binding CanSend}" HorizontalAlignment="Left" />
+                            <StackPanel x:Name="ClearHistoryConfirmation" IsVisible="False" Spacing="6" Margin="0,0,0,8">
+                                <TextBlock Text="Delete saved history and start a new conversation?" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="ConfirmClearHistoryButton" Content="Delete history" IsEnabled="{Binding CanSend}" />
+                                    <Button x:Name="CancelClearHistoryButton" Content="Cancel" />
+                                </StackPanel>
+                            </StackPanel>
                             <TextBlock Text="Cloud API base URL" />
                             <TextBox Text="{Binding CloudApiBase, Mode=TwoWay}" Margin="0,0,0,8" />
                             <TextBlock Text="Cloud API key" />
@@ -202,6 +239,12 @@
                             <TextBlock Text="{Binding GpuSelectionStatus}" TextWrapping="Wrap" />
                             <TextBlock Text="Telemetry only; inference GPU is configured in the model backend." TextWrapping="Wrap" />
                             <Button x:Name="RefreshGpusButton" Content="Refresh GPUs" HorizontalAlignment="Left" Margin="0,0,0,8" />
+                            <TextBlock Text="Avatar idle delay (seconds)" />
+                            <NumericUpDown x:Name="AvatarIdleDelayInput" Minimum="1" Maximum="3600"
+                                           Increment="1" Value="{Binding AvatarIdleDelaySeconds, Mode=TwoWay}" />
+                            <TextBlock Text="{Binding AvatarIdleStatus}" TextWrapping="Wrap" />
+                            <TextBlock Text="Mouse activity over Green Man windows or avatar activity wakes the avatar."
+                                       TextWrapping="Wrap" Margin="0,0,0,8" />
                             <CheckBox Content="Auto-Speak assistant replies" IsChecked="{Binding AutoSpeak, Mode=TwoWay}" Margin="0,0,0,8" />
                             <TextBlock Text="Piper voice (Linux)" TextWrapping="Wrap" />
                             <ComboBox x:Name="PiperVoiceCombo" HorizontalAlignment="Stretch"

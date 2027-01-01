@@ -12,7 +12,7 @@ internal sealed class PlasmaHeadRenderer
     private const int Framebuffer = 0x8D40, ColorBufferBit = 0x4000, Triangles = 4;
     private int _program, _buffer, _vao;
     private readonly bool _hasVao;
-    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality;
+    private int _width, _height, _time, _state, _jaw, _funnel, _energy, _quality, _idle, _waitingForOutput, _gaze;
 
     public PlasmaHeadRenderer(GlInterface gl)
     {
@@ -55,6 +55,9 @@ internal sealed class PlasmaHeadRenderer
             _time = Uniform(gl, "time"); _state = Uniform(gl, "state");
             _jaw = Uniform(gl, "jaw"); _funnel = Uniform(gl, "funnel");
             _energy = Uniform(gl, "energy"); _quality = Uniform(gl, "quality");
+            _idle = Uniform(gl, "idle");
+            _waitingForOutput = Uniform(gl, "waitingForOutput");
+            _gaze = Uniform(gl, "gaze");
         }
         catch { Dispose(gl); throw; }
         finally { if (vs != 0) gl.DeleteShader(vs); if (fs != 0) gl.DeleteShader(fs); }
@@ -73,7 +76,7 @@ internal sealed class PlasmaHeadRenderer
     private int Uniform(GlInterface gl, string name) => gl.GetUniformLocationString(_program, name);
 
     public void Render(GlInterface gl, int framebuffer, int width, int height, float time, float state,
-        float jaw, float funnel, float energy, bool lowQuality)
+        float jaw, float funnel, float energy, float idle, bool lowQuality, bool waitingForOutput, float gaze)
     {
         gl.BindFramebuffer(Framebuffer, framebuffer);
         gl.Viewport(0, 0, width, height);
@@ -86,6 +89,9 @@ internal sealed class PlasmaHeadRenderer
         gl.Uniform1f(_time, time); gl.Uniform1f(_state, state);
         gl.Uniform1f(_jaw, jaw); gl.Uniform1f(_funnel, funnel);
         gl.Uniform1f(_energy, energy); gl.Uniform1f(_quality, lowQuality ? 0 : 1);
+        gl.Uniform1f(_idle, idle);
+        gl.Uniform1f(_waitingForOutput, waitingForOutput ? 1 : 0);
+        gl.Uniform1f(_gaze, gaze);
         if (_hasVao) gl.BindVertexArray(_vao);
         gl.BindBuffer(ArrayBuffer, _buffer);
         gl.EnableVertexAttribArray(0);
@@ -101,7 +107,7 @@ internal sealed class PlasmaHeadRenderer
     }
 
     private const string Fragment = @"
-uniform float width, height, time, state, jaw, funnel, energy, quality;
+uniform float width, height, time, state, jaw, funnel, energy, quality, idle, waitingForOutput, gaze;
 float ellipsoid(vec3 p, vec3 r) {
     float k0=length(p/r), k1=length(p/(r*r));
     return k0*(k0-1.0)/max(k1,0.0001);
@@ -151,12 +157,27 @@ vec3 normalAt(vec3 p) {
         scene(p+vec3(0,e,0)).x-scene(p-vec3(0,e,0)).x,
         scene(p+vec3(0,0,e)).x-scene(p-vec3(0,0,e)).x));
 }
+float gridLine(float coordinate) {
+    return 1.0-smoothstep(0.04,0.16,abs(sin(coordinate*30.0)));
+}
+float wireGrid(vec3 p, vec3 normal) {
+    // Follow the moving jaw and blend the front and side projections across the face.
+    p.y+=jaw*0.16*(1.0-smoothstep(-0.55,-0.25,p.y));
+    float horizontal=gridLine(p.y);
+    float front=max(gridLine(p.x),0.65*gridLine(p.x+p.y));
+    float side=max(gridLine(p.z),0.65*gridLine(p.z+p.y));
+    float sideWeight=smoothstep(0.3,0.8,abs(normal.x));
+    return max(horizontal,mix(front,side,sideWeight));
+}
 void main() {
     // Fit the head to the shorter dimension, preserving margins at any aspect ratio.
     vec2 uv=(2.0*gl_FragCoord.xy-vec2(width,height))/min(width,height);
     vec3 ro=vec3(0.0,0.02,3.8);
     vec3 rd=normalize(vec3(uv*1.08,-2.5));
-    float angle=0.12*sin(time*0.45)+(state>1.5 && state<2.5 ? 0.14*sin(time*0.7) : 0.0);
+    float turn=smoothstep(0.0,0.65,idle);
+    float pool=smoothstep(0.65,1.0,idle);
+    float angle=(1.0-turn)*(0.12*sin(time*0.45)+(state>1.5 && state<2.5 ? 0.14*sin(time*0.7) : 0.0))
+                +3.14159265*turn;
     mat2 rot=mat2(cos(angle),-sin(angle),sin(angle),cos(angle));
     ro.xz=rot*ro.xz; rd.xz=rot*rd.xz;
     ro.y-=0.02*sin(time*0.9);
@@ -187,24 +208,48 @@ void main() {
         float rim=pow(1.0-max(dot(normal,-rd),0.0),2.0);
         float flow=noise(p*vec3(5.5,3.6,5.5)+vec3(0,-time*1.6,0));
         float fine=quality>0.5 ? noise(p*vec3(11.0,7.0,11.0)+vec3(0,-time*2.3,1.3)) : flow;
-        // Distorted vertical ridges stream upward over the underlying 3D anatomy.
+        // Keep a subtle moving plasma texture beneath the brighter wire structure.
         float warp=sin(p.y*8.0-time*2.2+flow*5.0)*2.0+fine*3.0;
         float filament=pow(1.0-abs(sin(p.x*24.0+p.z*8.0+warp)),4.0);
         float tongues=pow(clamp((flow*0.65+fine*0.35-0.22)*1.7,0.0,1.0),1.6);
         float flicker=0.9+0.1*sin(time*7.0+flow*8.0);
         float pulse=1.0+energy*0.5+(state>1.5 && state<2.5 ? 0.1*sin(time*3.0) : 0.0);
-        vec3 base=vec3(0.008,0.09,0.014)*(0.4+light);
-        vec3 emerald=vec3(0.025,0.68,0.065)*tongues*(0.35+0.65*light);
-        vec3 lime=vec3(0.42,1.2,0.09)*filament*(0.28+0.72*tongues)*(0.42+0.58*light);
-        col=(base+emerald+lime+vec3(0.025,0.35,0.035)*rim)*flicker*pulse;
+        float wire=wireGrid(p,normal);
+        vec3 base=vec3(0.003,0.025,0.005)*(0.4+light);
+        vec3 plasma=vec3(0.012,0.12,0.018)*tongues+vec3(0.035,0.15,0.012)*filament;
+        vec3 grid=vec3(0.045,0.75,0.12)*wire*(0.55+0.45*light);
+        col=(base+plasma+grid+vec3(0.015,0.20,0.025)*rim)*flicker*pulse;
         float mouthInside=1.0-smoothstep(0.70,1.0,length(vec2(p.x/(0.25-funnel*0.07),
                               (p.y+0.42+jaw*0.065)/(0.022+jaw*0.105))));
-        if(p.z<0.50) col*=1.0-0.90*mouthInside;
+        if(p.z>0.0 && p.z<0.50) col*=1.0-0.90*mouthInside;
         if(material>0.5) {
-            float iris=length(vec2((abs(p.x)-0.30)*1.15,p.y-0.22));
+            // Pupils move up and toward screen left while pondering.
+            vec2 look=gaze*vec2(-0.060,0.018);
+            float iris=length(vec2((p.x-sign(p.x)*0.30-look.x)*1.15,p.y-0.22-look.y));
             float pupil=1.0-smoothstep(0.018,0.036,iris);
             float edge=1.0-smoothstep(0.04,0.13,iris);
             col=vec3(0.018,0.24,0.035)*(0.5+0.5*edge)*(1.0-0.85*pupil);
+            float highlight=1.0-smoothstep(0.030,0.052,iris);
+            col=mix(col,vec3(1.0,0.85,0.02),waitingForOutput*highlight);
+        }
+        // Listening (microphone on): red eyes with a halo on the surrounding face.
+        if(state>0.5 && state<1.5 && p.z>0.0) {
+            vec2 eyePos=vec2((abs(p.x)-0.30)/0.135,(p.y-0.22)/0.075);
+            float eyeRadius=length(eyePos);
+            if(material>0.5)
+                col=mix(vec3(1.0,0.30,0.18),vec3(1.0,0.02,0.01),smoothstep(0.10,0.65,eyeRadius));
+            else
+                col+=vec3(0.85,0.015,0.0)*exp(-max(eyeRadius-0.8,0.0)*2.4);
+        }
+        if(pool>0.0) {
+            vec2 poolPos=(p.xy-vec2(0.0,0.10))/vec2(0.66,0.89);
+            float radius=length(poolPos);
+            float spiral=atan(poolPos.y,poolPos.x+0.0001)*3.0+radius*11.0-time*2.2+flow*2.5;
+            float bands=pow(0.5+0.5*sin(spiral),3.0);
+            float center=exp(-radius*3.0);
+            vec3 poolColor=vec3(0.004,0.045,0.009)+vec3(0.015,0.38,0.045)*bands
+                           +vec3(0.035,0.45,0.08)*center+vec3(0.008,0.14,0.02)*flow;
+            col=mix(col,poolColor,pool);
         }
     }
     OUTPUT=vec4(clamp(col,0.0,1.0),1.0);

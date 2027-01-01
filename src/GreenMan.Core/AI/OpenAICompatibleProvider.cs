@@ -188,6 +188,11 @@ public sealed class OpenAICompatibleProvider : ILlmProvider
                     {
                         if (!call.TryGetProperty("index", out var indexValue) || !indexValue.TryGetInt32(out var index) || index < 0 || index >= 128)
                             throw new JsonException("Provider returned an invalid tool call index.");
+                        if (firstToken is null)
+                        {
+                            firstToken = Stopwatch.GetElapsedTime(started);
+                            await onUpdate(new ChatStreamUpdate(ChatStreamKind.ToolCall, string.Empty)).ConfigureAwait(false);
+                        }
                         if (!toolCalls.TryGetValue(index, out var item))
                             toolCalls[index] = item = new ToolStreamBuilder();
                         if (call.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)

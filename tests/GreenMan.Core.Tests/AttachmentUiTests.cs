@@ -1,22 +1,76 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.SpellChecker;
 using Avalonia.Styling;
 using Avalonia.VisualTree;
 using GreenMan.Core.AI;
 using GreenMan.Core.Interfaces;
 using GreenMan.Core.Models;
 using GreenMan.Desktop;
+using GreenMan.Desktop.Controls;
 using Xunit;
 
 namespace GreenMan.Core.Tests;
 
 public sealed class AttachmentUiTests
 {
+    private sealed class WaitingProvider(string outcome = "response") : ILlmProvider
+    {
+        public ProviderKind Kind => ProviderKind.Local;
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseOutput { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource OutputSent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseCompletion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<string>>(["test"]);
+        public Task<ChatResponseMetrics> CompleteAsync(LlmRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public async Task<ChatResponseMetrics> CompleteStreamingAsync(
+            LlmRequest request, Func<ChatStreamUpdate, Task> onUpdate, CancellationToken cancellationToken = default)
+        {
+            await onUpdate(new ChatStreamUpdate(ChatStreamKind.Content, string.Empty));
+            Started.TrySetResult();
+            await ReleaseOutput.Task.WaitAsync(cancellationToken);
+            if (outcome == "error") throw new HttpRequestException("Test failure");
+            if (outcome == "response")
+            {
+                await onUpdate(new ChatStreamUpdate(ChatStreamKind.Thinking, "Thinking"));
+                OutputSent.TrySetResult();
+                await ReleaseCompletion.Task.WaitAsync(cancellationToken);
+                await onUpdate(new ChatStreamUpdate(ChatStreamKind.Content, "Done"));
+            }
+            return new ChatResponseMetrics(TimeSpan.Zero, TimeSpan.Zero, 0, 0, Kind, "test",
+                outcome == "response" ? "Done" : string.Empty);
+        }
+    }
+
+    private sealed class ToolOnlyWaitingProvider : ILlmProvider
+    {
+        private int _calls;
+        public ProviderKind Kind => ProviderKind.Local;
+        public TaskCompletionSource NextTurnStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Continue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<string>>(["test"]);
+        public Task<ChatResponseMetrics> CompleteAsync(LlmRequest request, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public async Task<ToolCallCompletion> CompleteWithToolsAsync(
+            LlmRequest request, IReadOnlyList<ToolSpec>? tools = null, CancellationToken cancellationToken = default)
+        {
+            if (_calls++ == 0)
+                return new ToolCallCompletion(null, [new ToolCall("1", "unknown_tool", "{}")], "test", TimeSpan.Zero);
+            NextTurnStarted.TrySetResult();
+            await Continue.Task.WaitAsync(cancellationToken);
+            return new ToolCallCompletion("Done", [], "test", TimeSpan.Zero);
+        }
+    }
+
     private sealed class StreamingProvider : ILlmProvider
     {
         public ProviderKind Kind => ProviderKind.Local;
@@ -103,13 +157,22 @@ public sealed class AttachmentUiTests
         }
     }
 
-    private sealed class FakeAnimatedSpeech : ITextToSpeechService, ISpeechAnimationSource
+    private sealed class FakeRateSpeech : ITextToSpeechService, ISpeechRateControl
+    {
+        public double Speed { get; set; }
+        public Task SpeakAsync(string text, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private sealed class FakeAnimatedSpeech : ITextToSpeechService, ISpeechAnimationSource, ISpeechWordTimingSource
     {
         public event Action<AvatarLipSyncFrame>? LipSyncFrame;
         public event Action<bool>? LipSyncAvailable;
+        public event Action<SpeechWordProgress>? WordSpoken;
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Spoken { get; private set; }
         public async Task SpeakAsync(string text, CancellationToken cancellationToken = default)
         {
+            Spoken = text;
             Started.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
         }
@@ -118,6 +181,7 @@ public sealed class AttachmentUiTests
             LipSyncAvailable?.Invoke(available);
             LipSyncFrame?.Invoke(frame);
         }
+        public void PublishWord(SpeechWordProgress word) => WordSpoken?.Invoke(word);
     }
 
     private sealed class FakeRecorder : IAudioRecorder
@@ -213,6 +277,593 @@ public sealed class AttachmentUiTests
     }
 
     [Fact]
+    public async Task PersistentMemoryCommandsAreLocalAndSurviveRestart()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-memory-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var first = new MainViewModel(store, startBackground: false, router: router) { SelectedModel = "local:test" };
+                Assert.Equal("[]", (await File.ReadAllTextAsync(store.MemoryPath)).Trim());
+                if (!OperatingSystem.IsWindows())
+                    Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(store.MemoryPath));
+                first.AttachImage([1, 2, 3], "image/png");
+                async Task Command(MainViewModel vm, string text)
+                {
+                    vm.Prompt = text;
+                    await vm.SendPromptAsync();
+                }
+                await Command(first, "/memories");
+                Assert.Contains("No memories", first.Messages.Last().Content);
+                await Command(first, "/remember Favorite color is green");
+                Assert.Contains("cloud providers", first.Messages.Last().Content);
+                Assert.Contains("remain attached", first.Messages.Last().Content);
+                Assert.Single(first.Attachments);
+                await Command(first, "/remember Prefers green tea");
+                var other = new MainViewModel(store, startBackground: false, router: router);
+                await Command(other, "/remember Uses Linux");
+                await Command(other, "/remember Green lamp");
+                await Command(first, "/memories");
+                Assert.Contains("1. Favorite color is green", first.Messages.Last().Content);
+                Assert.Contains("2. Prefers green tea", first.Messages.Last().Content);
+                Assert.Contains("3. Uses Linux", first.Messages.Last().Content);
+                Assert.Contains("4. Green lamp", first.Messages.Last().Content);
+                await Command(first, "/remember");
+                Assert.Contains("Usage:", first.Messages.Last().Content);
+                await Command(first, "/memories extra");
+                Assert.Contains("Usage:", first.Messages.Last().Content);
+                await Command(first, "/forget");
+                Assert.Contains("Usage:", first.Messages.Last().Content);
+                await Command(first, "/forget 9999");
+                Assert.Contains("Removed 0", first.Messages.Last().Content);
+                await Command(first, "/unknown");
+                Assert.Contains("Unknown command", first.Messages.Last().Content);
+                Assert.Empty(provider.Requests);
+                Assert.False(File.Exists(store.HistoryPath));
+                first.Prompt = "Tell me about my preferences";
+                await first.SendPromptAsync();
+                var local = Assert.Single(provider.Requests);
+                Assert.Contains(local.Messages, message => message.Role == "system" && message.Content.Contains("Green lamp"));
+                Assert.Contains(local.Messages, message => message.Role == "user" && message.Images is { Count: 1 });
+                Assert.Empty(first.Attachments);
+                Assert.DoesNotContain(local.Messages, message => message.Content.Contains("/remember"));
+
+                var cloud = new StreamingProvider();
+                cloud.Continue.SetResult();
+                var cloudRouter = new ProviderRouter();
+                cloudRouter.Register(ProviderKind.Cloud, cloud);
+                var restored = new MainViewModel(store, startBackground: false, router: cloudRouter)
+                {
+                    SelectedModel = "cloud:test",
+                    Prompt = "What do you know?"
+                };
+                await restored.SendPromptAsync();
+                var request = Assert.Single(cloud.Requests);
+                var memoryMessage = Assert.Single(request.Messages, message => message.Role == "system");
+                Assert.Contains("Favorite color is green", memoryMessage.Content);
+                Assert.Contains("Prefers green tea", memoryMessage.Content);
+                Assert.Contains("Uses Linux", memoryMessage.Content);
+                Assert.Equal(ProviderKind.Cloud, request.Kind);
+                Assert.DoesNotContain(request.Messages, message => message.Content.Contains("/remember"));
+                restored.ContextTextBudget = 1024;
+                restored.Prompt = new string('x', 1000);
+                await restored.SendPromptAsync();
+                Assert.Contains("omitted", restored.ContextStatus);
+                Assert.Contains(cloud.Requests[1].Messages, message => message.Role == "system" && message.Content.Contains("Green lamp"));
+
+                await Command(restored, "/forget 2");
+                Assert.Contains("Removed 1", restored.Messages.Last().Content);
+                await Command(restored, "/forget GREEN");
+                Assert.Contains("Removed 2", restored.Messages.Last().Content);
+                await Command(restored, "/memories");
+                Assert.DoesNotContain("green", restored.Messages.Last().Content, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("1. Uses Linux", restored.Messages.Last().Content);
+                restored.Prompt = "What remains?";
+                await restored.SendPromptAsync();
+                var updated = Assert.Single(cloud.Requests[2].Messages, message => message.Role == "system").Content;
+                Assert.Contains("Uses Linux", updated);
+                Assert.DoesNotContain("green", updated, StringComparison.OrdinalIgnoreCase);
+                restored.ClearConversationHistory();
+                Assert.True(File.Exists(store.MemoryPath));
+                var afterClear = new MainViewModel(store, startBackground: false, router: cloudRouter);
+                await Command(afterClear, "/memories");
+                Assert.Contains("Uses Linux", afterClear.Messages.Last().Content);
+                Assert.Equal(3, cloud.Requests.Count);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task SlashSuggestionsSupportKeyboardAndForgetSelection()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-slash-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var vm = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore());
+                vm.Prompt = "/remember Likes coffee";
+                await vm.SendPromptAsync();
+                vm.Prompt = "/remember Likes tea";
+                await vm.SendPromptAsync();
+                var window = new MainWindow(vm);
+                window.Show();
+                var input = window.FindControl<TextBox>("PromptInput")!;
+                var popup = window.FindControl<Popup>("SlashSuggestionPopup")!;
+                var list = window.FindControl<ListBox>("SlashSuggestionList")!;
+                async Task Flush() => await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                static string Text(object? item) => ((TextBlock)((ListBoxItem)item!).Content!).Text!;
+                input.Focus();
+                window.KeyTextInput("/");
+                await Flush();
+                Assert.True(popup.IsOpen);
+                Assert.Equal(new[] { "/remember", "/memories", "/forget" }, list.Items.Select(Text));
+                window.KeyTextInput("fo");
+                await Flush();
+                Assert.Equal("/forget", Text(Assert.Single(list.Items)));
+                window.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Equal("/forget ", input.Text);
+                Assert.True(popup.IsOpen);
+                Assert.Equal(new[] { "1. Likes coffee", "2. Likes tea" }, list.Items.Select(Text));
+                window.KeyTextInput("tea");
+                await Flush();
+                Assert.Equal("2. Likes tea", Text(Assert.Single(list.Items)));
+                window.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Equal("/forget 2", input.Text);
+                Assert.False(popup.IsOpen);
+                Assert.Contains("Likes tea", await File.ReadAllTextAsync(store.MemoryPath));
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Contains("Removed 1", vm.Messages.Last().Content);
+                Assert.DoesNotContain("Likes tea", await File.ReadAllTextAsync(store.MemoryPath));
+                input.Text = "/memories";
+                await Flush();
+                Assert.True(popup.IsOpen);
+                Assert.Equal(-1, list.SelectedIndex);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Contains("1. Likes coffee", vm.Messages.Last().Content);
+                input.Text = "/forget missing";
+                await Flush();
+                var noMatch = Assert.IsType<ListBoxItem>(Assert.Single(list.Items));
+                Assert.False(noMatch.IsEnabled);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Contains("Removed 0", vm.Messages.Last().Content);
+                input.Text = "/";
+                await Flush();
+                window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+                Assert.False(popup.IsOpen);
+                input.Text = "";
+                await Flush();
+                window.KeyTextInput("/");
+                await Flush();
+                window.KeyPressQwerty(PhysicalKey.ArrowDown, RawInputModifiers.None);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Equal("/remember ", input.Text);
+                Assert.False(popup.IsOpen);
+                window.KeyTextInput("A new fact");
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Contains("A new fact", await File.ReadAllTextAsync(store.MemoryPath));
+                input.Text = "ordinary / text";
+                input.CaretIndex = input.Text.Length;
+                await Flush();
+                Assert.False(popup.IsOpen);
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.Shift);
+                await Flush();
+                Assert.Contains("\n", input.Text);
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task ForgetSuggestionDoesNotDeleteWrongMemoryIfListChanges()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-slash-stale-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var vm = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore());
+                foreach (var fact in new[] { "first", "second", "third" })
+                {
+                    vm.Prompt = "/remember " + fact;
+                    await vm.SendPromptAsync();
+                }
+                var window = new MainWindow(vm);
+                window.Show();
+                var input = window.FindControl<TextBox>("PromptInput")!;
+                var popup = window.FindControl<Popup>("SlashSuggestionPopup")!;
+                var list = window.FindControl<ListBox>("SlashSuggestionList")!;
+                async Task Flush() => await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                input.Focus();
+                input.Text = "/forget ";
+                await Flush();
+                Assert.True(popup.IsOpen);
+                var second = Assert.IsType<ListBoxItem>(list.Items[1]);
+                list.UpdateLayout();
+                var popupRoot = Assert.IsAssignableFrom<TopLevel>(TopLevel.GetTopLevel(second));
+                var click = second.TranslatePoint(new Point(second.Bounds.Width / 2, second.Bounds.Height / 2), popupRoot);
+                Assert.NotNull(click);
+                popupRoot.MouseDown(click.Value, MouseButton.Left, RawInputModifiers.None);
+                popupRoot.MouseUp(click.Value, MouseButton.Left, RawInputModifiers.None);
+                await Flush();
+                Assert.Equal("/forget 2", input.Text);
+                var other = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore()) { Prompt = "/forget 1" };
+                await other.SendPromptAsync();
+                window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+                await Flush();
+                Assert.Contains("changed", vm.Messages.Last().Content);
+                Assert.Equal(new[] { "second", "third" },
+                    System.Text.Json.JsonSerializer.Deserialize<string[]>(await File.ReadAllTextAsync(store.MemoryPath)));
+
+                await File.WriteAllTextAsync(store.MemoryPath, "invalid json");
+                input.Text = "/forget ";
+                await Flush();
+                Assert.True(popup.IsOpen);
+                var error = Assert.IsType<ListBoxItem>(Assert.Single(list.Items));
+                Assert.False(error.IsEnabled);
+                Assert.Contains("Could not load memories", Assert.IsType<TextBlock>(error.Content).Text);
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task PersistentMemoriesReachEveryAssistantToolTurn()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-memory-assistant-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new ToolProvider("unknown_tool");
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router: router)
+                {
+                    SelectedModel = "local:test",
+                    SelectedMode = "Assistant",
+                    Prompt = "/remember Prefers concise answers"
+                };
+                await vm.SendPromptAsync();
+                Assert.Empty(provider.Requests);
+                vm.Prompt = "Use a tool";
+                await vm.SendPromptAsync();
+                Assert.Equal(2, provider.Requests.Count);
+                Assert.All(provider.Requests, request =>
+                {
+                    var system = Assert.Single(request.Messages, message => message.Role == "system");
+                    Assert.Contains("Prefers concise answers", system.Content);
+                    Assert.Contains("Use tool results", system.Content);
+                    Assert.DoesNotContain(request.Messages, message => message.Content.Contains("/remember"));
+                });
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task UnavailableMemoryIsReportedWithoutLosingDataOrSendingRequest()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-memory-error-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                await File.WriteAllTextAsync(store.MemoryPath, "invalid json");
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(store, startBackground: false, router: router)
+                {
+                    SelectedModel = "local:test",
+                    Prompt = "normal prompt"
+                };
+                Assert.Contains(vm.Messages, message => message.Content.Contains("could not be loaded"));
+                await vm.SendPromptAsync();
+                Assert.Contains("request not sent", vm.Messages.Last().Content);
+                Assert.Equal("normal prompt", vm.Prompt);
+                Assert.Empty(provider.Requests);
+                vm.Prompt = "/remember new fact";
+                await vm.SendPromptAsync();
+                Assert.Contains("operation failed", vm.Messages.Last().Content);
+                Assert.Equal("invalid json", await File.ReadAllTextAsync(store.MemoryPath));
+
+                await File.WriteAllTextAsync(store.MemoryPath, "[\"existing\"]");
+                using (new FileStream(store.MemoryPath + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    vm.Prompt = "/remember blocked";
+                    await vm.SendPromptAsync();
+                    Assert.Contains("operation failed", vm.Messages.Last().Content);
+                    Assert.Equal("[\"existing\"]", await File.ReadAllTextAsync(store.MemoryPath));
+                }
+                vm.Prompt = "try again";
+                await vm.SendPromptAsync();
+                var request = Assert.Single(provider.Requests);
+                Assert.Contains(request.Messages, message => message.Role == "system" && message.Content.Contains("existing"));
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task ConversationPersistsTextAndReusesItWithCloudModels()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-history-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var first = new MainViewModel(store, startBackground: false, router: router)
+                {
+                    SelectedModel = "local:test",
+                    Prompt = "Remember this"
+                };
+                var path = Path.Combine(directory, "document.txt");
+                await File.WriteAllTextAsync(path, "document excerpt");
+                await first.AttachFileAsync(path);
+                first.AttachImage([1, 2, 3], "image/png");
+                await first.SendPromptAsync();
+                var saved = await File.ReadAllTextAsync(store.HistoryPath);
+                Assert.Contains("document excerpt", saved);
+                Assert.DoesNotContain("AQID", saved);
+                Assert.Contains("Image attachment was not retained", saved);
+                if (!OperatingSystem.IsWindows())
+                    Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(store.HistoryPath));
+
+                var cloud = new StreamingProvider();
+                cloud.Continue.SetResult();
+                var cloudRouter = new ProviderRouter();
+                cloudRouter.Register(ProviderKind.Cloud, cloud);
+                var restored = new MainViewModel(store, startBackground: false, router: cloudRouter)
+                {
+                    SelectedModel = "cloud:test",
+                    Prompt = "What did I say?"
+                };
+                Assert.Contains(restored.Messages, entry => entry.Role == "You" && entry.Content.Contains("document excerpt"));
+                await restored.SendPromptAsync();
+                var request = Assert.Single(cloud.Requests);
+                Assert.Equal(ProviderKind.Cloud, request.Kind);
+                Assert.Contains(request.Messages, message => message.Role == "user" &&
+                    message.Content.Contains("Remember this") && message.Content.Contains("document excerpt") &&
+                    message.Content.Contains("Image attachment was not retained") && message.Images is null);
+                Assert.Contains(request.Messages, message => message.Role == "assistant" && message.Content == "Hello world");
+                Assert.Equal("What did I say?", request.Messages[^1].Content);
+                restored.ClearConversationHistory();
+                Assert.False(File.Exists(store.HistoryPath));
+                var cleared = new MainViewModel(store, startBackground: false, router: cloudRouter);
+                Assert.DoesNotContain(cleared.Messages, entry => entry.Content.Contains("Remember this"));
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task ContextBudgetKeepsNewestWholeTurnsAndRejectsOversizeInput()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-context-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router: router)
+                {
+                    SelectedModel = "local:test",
+                    ContextTextBudget = 1024,
+                    Prompt = new string('a', 600)
+                };
+                await vm.SendPromptAsync();
+                vm.Prompt = new string('b', 500);
+                await vm.SendPromptAsync();
+                var request = provider.Requests[1];
+                Assert.Single(request.Messages);
+                Assert.Equal(new string('b', 500), request.Messages[0].Content);
+                Assert.Contains("omitted 2 older message(s)", vm.ContextStatus);
+                Assert.Contains(new string('a', 600), await File.ReadAllTextAsync(new UiSettingsStore(directory).HistoryPath));
+
+                vm.Prompt = string.Concat(Enumerable.Repeat("😀", 300));
+                await vm.SendPromptAsync();
+                Assert.Equal(2, provider.Requests.Count);
+                Assert.NotEmpty(vm.Prompt);
+                Assert.Contains("exceed", vm.ContextStatus);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task CorruptHistoryIsPreservedUntilConfirmedClear()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-history-error-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                await File.WriteAllTextAsync(store.HistoryPath, "invalid history");
+                var provider = new StreamingProvider();
+                provider.Continue.SetResult();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(store, startBackground: false, router: router, secretStore: new FakeSecretStore())
+                {
+                    SelectedModel = "local:test",
+                    Prompt = "still works"
+                };
+                Assert.Contains("could not be loaded", vm.HistoryStatus);
+                await vm.SendPromptAsync();
+                Assert.Equal("invalid history", await File.ReadAllTextAsync(store.HistoryPath));
+
+                var window = new MainWindow(vm);
+                window.Show();
+                window.FindControl<Button>("SettingsButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                var budget = window.FindControl<NumericUpDown>("ContextBudgetInput")!;
+                budget.Value = 2048;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(2048, vm.ContextTextBudget);
+                await vm.SaveSettingsAsync();
+                Assert.Equal(2048, store.Load().ContextTextBudget);
+                var confirmation = window.FindControl<StackPanel>("ClearHistoryConfirmation")!;
+                window.FindControl<Button>("ClearHistoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.True(confirmation.IsVisible);
+                window.FindControl<Button>("CancelClearHistoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.True(File.Exists(store.HistoryPath));
+                window.FindControl<Button>("ClearHistoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                window.FindControl<Button>("ConfirmClearHistoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.False(File.Exists(store.HistoryPath));
+                Assert.DoesNotContain(vm.Messages, message => message.Content == "still works");
+                Assert.Contains("history cleared", vm.HistoryStatus);
+                vm.Prompt = "new conversation";
+                await vm.SendPromptAsync();
+                Assert.Single(provider.Requests[^1].Messages);
+                Assert.Contains("new conversation", await File.ReadAllTextAsync(store.HistoryPath));
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task PromptSpellCheckOffersAmericanEnglishSuggestions()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-spellcheck-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false);
+                var window = new MainWindow(vm);
+                window.Show();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var input = window.FindControl<TextBox>("PromptInput")!;
+                var presenter = Assert.Single(input.GetVisualDescendants().OfType<SpellCheckerTextPresenter>());
+                input.Text = "mispelled color";
+                input.CaretIndex = 3;
+                var errors = presenter.SpellChecker.CheckSpellingFullText(input.Text);
+                Assert.Equal("mispelled", Assert.Single(errors).Word);
+                Assert.Contains(presenter.TextLayout.TextLines.SelectMany(line => line.TextRuns),
+                    run => run.Properties?.TextDecorations?.Any(decoration => decoration.Location == TextDecorationLocation.Underline) == true);
+                Assert.DoesNotContain(window.GetVisualDescendants().OfType<TextBox>()
+                    .Where(box => box != input)
+                    .SelectMany(box => box.GetVisualDescendants()), v => v is SpellCheckerTextPresenter);
+                input.Focus();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var location = presenter.TextLayout.HitTestTextPosition(3);
+                var point = presenter.TranslatePoint(new Point(location.X, location.Y + location.Height / 2), window);
+                Assert.NotNull(point);
+                window.MouseDown(point.Value, MouseButton.Right, RawInputModifiers.None);
+                window.MouseUp(point.Value, MouseButton.Right, RawInputModifiers.None);
+                var menu = Assert.IsType<MenuFlyout>(input.ContextFlyout);
+                Assert.True(menu.IsOpen);
+                var correction = menu.Items.OfType<MenuItem>().First(item => Equals(item.Header, "misspelled"));
+                correction.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+                Assert.Equal("misspelled color", input.Text);
+                Assert.Equal(input.Text, vm.Prompt);
+                menu.Hide();
+                input.Text = "mispelled color";
+                input.CaretIndex = "mispelled".Length;
+                input.RaiseEvent(new ContextRequestedEventArgs());
+                Assert.Contains(menu.Items.OfType<MenuItem>(), item => Equals(item.Header, "misspelled"));
+                menu.Hide();
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AssistantSpeechRemovesMarkupWithoutChangingDisplayedText()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-speech-text-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var speech = new FakeSpeech();
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, speech: speech);
+                const string original = "## Heading\n- **Hello** _world_ 😊 [guide](https://example.com) `file_name`.";
+                var entry = new ChatEntry("Assistant", original);
+                var speaking = vm.ToggleSpeechAsync(entry);
+                await speech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("Heading Hello world guide file_name.", speech.Spoken);
+                Assert.Equal(original, entry.Content);
+                var symbolsOnly = new ChatEntry("Assistant", "***😊***");
+                await vm.ToggleSpeechAsync(symbolsOnly);
+                await speaking;
+                Assert.False(symbolsOnly.IsSpeaking);
+                Assert.False(entry.IsSpeaking);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task AvatarWindowIsIndependentResizableAndRequestsTopmost()
     {
         var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-ui-" + Guid.NewGuid());
@@ -245,6 +896,279 @@ public sealed class AttachmentUiTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task AvatarPupilsIndicateWaitingForFirstModelOutput()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-waiting-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new WaitingProvider();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router, secretStore: new FakeSecretStore())
+                { SelectedModel = "local:test", Prompt = "hi" };
+                var main = new MainWindow(vm);
+                main.Show();
+                main.FindControl<Button>("AvatarButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                var field = typeof(MainWindow).GetField("_avatarWindow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var avatar = Assert.IsType<AvatarWindow>(field.GetValue(main));
+                var control = Assert.Single(avatar.GetVisualDescendants().OfType<HologramAvatarControl>());
+                Assert.False(control.IsWaitingForModelOutput);
+
+                var send = vm.SendPromptAsync();
+                await provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(vm.IsWaitingForModelOutput);
+                Assert.True(control.IsWaitingForModelOutput);
+                avatar.Close();
+                main.FindControl<Button>("AvatarButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                avatar = Assert.IsType<AvatarWindow>(field.GetValue(main));
+                control = Assert.Single(avatar.GetVisualDescendants().OfType<HologramAvatarControl>());
+                Assert.True(control.IsWaitingForModelOutput);
+                provider.ReleaseOutput.SetResult();
+                await provider.OutputSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(vm.IsSending);
+                Assert.False(vm.IsWaitingForModelOutput);
+                Assert.False(control.IsWaitingForModelOutput);
+                provider.ReleaseCompletion.SetResult();
+                await send.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(vm.IsWaitingForModelOutput);
+                main.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("error")]
+    [InlineData("empty")]
+    public async Task AvatarWaitingIndicatorClearsWithoutOutput(string outcome)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-waiting-end-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new WaitingProvider(outcome);
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router, secretStore: new FakeSecretStore())
+                { SelectedModel = "local:test", Prompt = "hi" };
+                var send = vm.SendPromptAsync();
+                await provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(vm.IsWaitingForModelOutput);
+                if (outcome == "cancel") vm.StopSending();
+                else provider.ReleaseOutput.SetResult();
+                await send.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(vm.IsWaitingForModelOutput);
+                Assert.False(vm.IsSending);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task AssistantToolOnlyOutputClearsWaitingIndicatorForLaterTurns()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-tool-output-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new ToolOnlyWaitingProvider();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router, secretStore: new FakeSecretStore())
+                { SelectedModel = "local:test", SelectedMode = "Assistant", Prompt = "hi" };
+                var send = vm.SendPromptAsync();
+                await provider.NextTurnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(vm.IsSending);
+                Assert.False(vm.IsWaitingForModelOutput);
+                Assert.DoesNotContain(vm.Messages, m => m.Role == "Assistant" && string.IsNullOrEmpty(m.Content));
+                provider.Continue.SetResult();
+                await send.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(vm.IsWaitingForModelOutput);
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AvatarPondersUntilItStartsAnswering(bool autoSpeak)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-ponder-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var provider = new StreamingProvider();
+                var router = new ProviderRouter();
+                router.Register(ProviderKind.Local, provider);
+                var speech = new FakeSpeech();
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, router,
+                    speech: speech, secretStore: new FakeSecretStore())
+                { SelectedModel = "local:test", Prompt = "hi", AutoSpeak = autoSpeak };
+                var main = new MainWindow(vm);
+                main.Show();
+                main.FindControl<Button>("AvatarButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                var field = typeof(MainWindow).GetField("_avatarWindow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var control = Assert.Single(Assert.IsType<AvatarWindow>(field.GetValue(main))
+                    .GetVisualDescendants().OfType<HologramAvatarControl>());
+
+                var send = vm.SendPromptAsync();
+                await provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                // Answer text is streaming: only a spoken reply keeps the eyes raised.
+                Assert.Equal(autoSpeak, control.IsPondering);
+                provider.Continue.SetResult();
+                await send.WaitAsync(TimeSpan.FromSeconds(5));
+                if (autoSpeak) await speech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(control.IsPondering);
+                vm.StopAudio();
+                main.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task AvatarIdleDelayPersistsAndBothWindowsWakeAvatar()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-idle-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var speech = new FakeSpeech();
+                var vm = new MainViewModel(store, startBackground: false, speech: speech, secretStore: new FakeSecretStore());
+                var main = new MainWindow(vm);
+                main.Show();
+                main.FindControl<NumericUpDown>("AvatarIdleDelayInput")!.Value = 1;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(1, vm.AvatarIdleDelaySeconds);
+                Assert.True(await vm.SaveSettingsAsync());
+                Assert.Equal(1, store.Load().AvatarIdleDelaySeconds);
+                var restored = new MainViewModel(store, startBackground: false, speech: new FakeSpeech(), secretStore: new FakeSecretStore());
+                Assert.Equal(1, restored.AvatarIdleDelaySeconds);
+                main.FindControl<Button>("AvatarButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                var field = typeof(MainWindow).GetField("_avatarWindow", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var avatar = Assert.IsType<AvatarWindow>(field.GetValue(main));
+                var control = Assert.Single(avatar.GetVisualDescendants().OfType<HologramAvatarControl>());
+                Assert.Equal(1, control.IdleDelaySeconds);
+                var idleField = typeof(HologramAvatarControl).GetField("_idleAnimation", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                var animation = Assert.IsType<AvatarIdleAnimation>(idleField.GetValue(control));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                async Task WaitFor(Func<bool> condition)
+                {
+                    while (!condition()) await Task.Delay(25, timeout.Token);
+                }
+
+                await WaitFor(() => animation.Progress >= 0.15f);
+                main.MouseMove(new Point(100, 100), RawInputModifiers.None);
+                await WaitFor(() => animation.Progress <= 0.01f);
+                await WaitFor(() => animation.Progress >= 0.15f);
+                avatar.MouseMove(new Point(120, 120), RawInputModifiers.None);
+                await WaitFor(() => animation.Progress <= 0.01f);
+                await WaitFor(() => animation.Progress >= 0.15f);
+                var entry = new ChatEntry("Assistant", "Hello");
+                var speaking = vm.ToggleSpeechAsync(entry);
+                await speech.Started.Task.WaitAsync(timeout.Token);
+                await WaitFor(() => animation.Progress <= 0.01f);
+                await vm.ToggleSpeechAsync(entry);
+                await speaking;
+                main.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task AvatarVoiceSpeedSavesRestoresAndReportsSaveErrors()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-speed-ui-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var speech = new FakeRateSpeech();
+                var vm = new MainViewModel(store, startBackground: false, speech: speech, secretStore: new FakeSecretStore());
+                var avatar = new AvatarWindow(new Border(), vm);
+                avatar.Show();
+                var slider = avatar.GetVisualDescendants().OfType<Slider>().Single();
+                var speedPanel = avatar.GetVisualDescendants().OfType<Border>().Single(control => control.Name == "VoiceSpeedPanel");
+                Assert.False(speedPanel.IsVisible);
+                avatar.MouseMove(new Point(120, 120), RawInputModifiers.None);
+                Assert.True(speedPanel.IsVisible);
+                avatar.UpdateLayout();
+                var sliderPoint = slider.TranslatePoint(new Point(slider.Bounds.Width / 2, slider.Bounds.Height / 2), avatar);
+                Assert.NotNull(sliderPoint);
+                avatar.MouseMove(sliderPoint.Value, RawInputModifiers.None);
+                Assert.True(speedPanel.IsVisible);
+                avatar.MouseMove(new Point(-10, -10), RawInputModifiers.None);
+                Assert.False(speedPanel.IsVisible);
+                avatar.MouseMove(new Point(120, 120), RawInputModifiers.None);
+                Assert.True(speedPanel.IsVisible);
+                Assert.True(slider.IsEnabled);
+                Assert.Equal(1, slider.Value);
+                avatar.UpdateLayout();
+                var clickPoint = slider.TranslatePoint(new Point(slider.Bounds.Width - 10, slider.Bounds.Height / 2), avatar);
+                Assert.NotNull(clickPoint);
+                avatar.MouseDown(clickPoint.Value, MouseButton.Left, RawInputModifiers.None);
+                avatar.MouseUp(clickPoint.Value, MouseButton.Left, RawInputModifiers.None);
+                Assert.True(speedPanel.IsVisible);
+                Assert.True(slider.Value > 1);
+                slider.Value = 1.5;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(1.5, vm.VoiceSpeed, 6);
+                Assert.Equal(1.5, speech.Speed, 6);
+                Assert.Equal(1.5, store.Load().VoiceSpeed, 6);
+                Assert.Contains("150", vm.VoiceSpeedLabel);
+                var restoredSpeech = new FakeRateSpeech();
+                var restored = new MainViewModel(store, startBackground: false, speech: restoredSpeech, secretStore: new FakeSecretStore());
+                Assert.Equal(1.5, restored.VoiceSpeed, 6);
+                Assert.Equal(1.5, restoredSpeech.Speed, 6);
+
+                File.Delete(Path.Combine(directory, "settings.json"));
+                Directory.CreateDirectory(Path.Combine(directory, "settings.json"));
+                slider.Value = 1.7;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Contains("Could not save voice speed", vm.VoiceSpeedStatus);
+                avatar.Close();
+
+                var unsupported = new MainViewModel(store, startBackground: false, speech: new FakeSpeech(), secretStore: new FakeSecretStore());
+                var unsupportedWindow = new AvatarWindow(new Border(), unsupported);
+                unsupportedWindow.Show();
+                Assert.False(unsupportedWindow.GetVisualDescendants().OfType<Slider>().Single().IsEnabled);
+                Assert.Contains("unavailable", unsupported.VoiceSpeedStatus);
+                unsupportedWindow.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     [Fact]
@@ -323,6 +1247,71 @@ public sealed class AttachmentUiTests
                 Assert.Equal(default, vm.LipSyncFrame);
                 Assert.False(vm.HasAvatarLipSyncStatus);
                 Assert.Equal(AvatarState.Idle, vm.AvatarActivity);
+                avatar.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task AvatarSubtitlesHighlightWordsAndClearOnStop()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-avatar-subtitle-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var speech = new FakeAnimatedSpeech();
+                var vm = new MainViewModel(new UiSettingsStore(directory), startBackground: false, speech: speech);
+                var content = string.Join(" ", Enumerable.Repeat("earlier", 20)) + " **final** word.";
+                var entry = new ChatEntry("Assistant", content);
+                var speaking = vm.ToggleSpeechAsync(entry);
+                await speech.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.NotNull(vm.AvatarSubtitle);
+                Assert.Equal("", vm.AvatarSubtitle.Current);
+
+                var avatar = new AvatarWindow(new Border(), vm) { Width = 240, Height = 240 };
+                avatar.Show();
+                avatar.MouseMove(new Point(120, 120), RawInputModifiers.None);
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                avatar.UpdateLayout();
+                var speedPanel = avatar.GetVisualDescendants().OfType<Border>().Single(control => control.Name == "VoiceSpeedPanel");
+                var captionScroll = avatar.GetVisualDescendants().OfType<ScrollViewer>().Single(control => control.Name == "SubtitleScrollViewer");
+                Assert.True(speedPanel.IsVisible);
+                Assert.True(captionScroll.Bounds.Height > 0);
+                Assert.True(speedPanel.Bounds.Bottom <= captionScroll.Bounds.Top);
+                var spokenText = Assert.IsType<string>(speech.Spoken);
+                Assert.DoesNotContain("*", spokenText);
+                var start = spokenText.IndexOf("final", StringComparison.Ordinal);
+                await Task.Run(() => speech.PublishWord(new SpeechWordProgress(start, 5, true)));
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                var subtitle = Assert.IsType<AvatarSubtitle>(vm.AvatarSubtitle);
+                Assert.Equal("final", subtitle.Current);
+                Assert.True(subtitle.IsApproximate);
+                Assert.EndsWith(" word.", subtitle.After);
+                Assert.True((subtitle.Before + subtitle.Current + subtitle.After).Length <= 96);
+                Assert.Contains(avatar.GetVisualDescendants().OfType<TextBlock>(),
+                    block => block.IsVisible && block.Text == "Word highlighting is approximate");
+                Assert.Contains(avatar.GetVisualDescendants().OfType<TextBlock>(),
+                    block => block.Inlines?.OfType<Avalonia.Controls.Documents.Run>()
+                        .Any(run => run.Text == "final" && run.FontWeight == FontWeight.Bold) == true);
+
+                speech.PublishWord(new SpeechWordProgress(start, 5, false));
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.False(vm.AvatarSubtitle!.IsApproximate);
+                speech.PublishWord(new SpeechWordProgress(-1, 2, false));
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal("final", vm.AvatarSubtitle!.Current);
+                await vm.ToggleSpeechAsync(entry);
+                await speaking;
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Null(vm.AvatarSubtitle);
                 avatar.Close();
                 return true;
             }, CancellationToken.None);
@@ -424,6 +1413,40 @@ public sealed class AttachmentUiTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task RestoredConversationOpensAtBottomAndRespectsManualScrolling()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "greenman-start-scroll-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var session = HeadlessUnitTestSession.StartNew(typeof(TestApplication));
+            await session.Dispatch(async () =>
+            {
+                var store = new UiSettingsStore(directory);
+                var saved = Enumerable.Range(1, 50)
+                    .Select(i => System.Text.Json.JsonSerializer.Serialize(new { role = "assistant", content = $"Previous response {i}" }));
+                await File.WriteAllLinesAsync(store.HistoryPath, saved);
+                var vm = new MainViewModel(store, startBackground: false, secretStore: new FakeSecretStore());
+                var window = new MainWindow(vm);
+                window.Show();
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                window.UpdateLayout();
+                var scroll = window.FindControl<ScrollViewer>("ChatScrollViewer")!;
+                Assert.True(scroll.Extent.Height > scroll.Viewport.Height);
+                Assert.InRange(Math.Abs(scroll.Offset.Y - (scroll.Extent.Height - scroll.Viewport.Height)), 0, 0.5);
+
+                scroll.Offset = new Vector(0, 0);
+                vm.Messages.Add(new ChatEntry("Assistant", "New response"));
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+                Assert.Equal(0, scroll.Offset.Y);
+                window.Close();
+                return true;
+            }, CancellationToken.None);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     [Fact]
@@ -889,9 +1912,13 @@ public sealed class AttachmentUiTests
                 speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 Assert.True(entry.IsSpeaking);
                 var mic = window.FindControl<Button>("MicrophoneButton")!;
+                Avalonia.Media.Color? MicBackground() => (mic.GetVisualDescendants()
+                    .OfType<Avalonia.Controls.Presenters.ContentPresenter>().First().Background as ISolidColorBrush)?.Color;
+                var originalBackground = MicBackground();
                 mic.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await recorder.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.True(vm.IsRecording);
+                Assert.Equal(Color.Parse("#D92D20"), MicBackground());
                 Assert.Equal(AvatarState.Listening, vm.AvatarActivity);
                 Assert.False(entry.IsSpeaking);
                 speak.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
@@ -900,6 +1927,7 @@ public sealed class AttachmentUiTests
                 Assert.Equal("Stop mic", vm.MicrophoneLabel);
                 mic.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
                 await transcriber.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(originalBackground, MicBackground());
                 async Task WaitForTranscription()
                 {
                     while (vm.IsRecording || vm.IsTranscribing) await Task.Delay(10);

@@ -69,6 +69,9 @@ public sealed class UiSettings
     public string WhisperModelPath { get; set; } = "";
     public string WhisperExecutable { get; set; } = "whisper-cli";
     public string? SelectedGpuId { get; set; }
+    public int ContextTextBudget { get; set; } = 65536;
+    public double VoiceSpeed { get; set; } = SpeechSpeed.Normal;
+    public int AvatarIdleDelaySeconds { get; set; } = 60;
 }
 
 public sealed record PiperVoice(string Label, string Path)
@@ -123,11 +126,19 @@ public sealed class UiSettingsStore
     }
 
     public string DatasetPath => Path.Combine(Path.GetDirectoryName(_path)!, "dataset.jsonl");
+    public string HistoryPath => Path.Combine(Path.GetDirectoryName(_path)!, "conversation.jsonl");
+    public string MemoryPath => Path.Combine(Path.GetDirectoryName(_path)!, "memories.json");
 }
 
 public sealed class MainViewModel : INotifyPropertyChanged
 {
+    internal const string RememberCommand = "/remember";
+    internal const string MemoriesCommand = "/memories";
+    internal const string ForgetCommand = "/forget";
+    internal static readonly IReadOnlyList<string> SlashCommands = [RememberCommand, MemoriesCommand, ForgetCommand];
     private readonly UiSettingsStore _settingsStore;
+    private readonly ConversationHistoryStore _historyStore;
+    private readonly PersistentMemoryStore _memoryStore;
     private readonly IDocumentReaderService _documentReader = new DocumentReaderService();
     private readonly ISecretStore _secretStore;
     private readonly OllamaProvider _localProvider = new();
@@ -142,6 +153,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private readonly DispatcherTimer _telemetryTimer;
     private UiSettings _settings;
     private string _prompt = string.Empty;
+    private (int Number, string Fact)? _selectedMemoryToForget;
     private string _selectedModel = "local:qwen3-vl:4b-instruct";
     private string _selectedMode = "Chat";
     private string _status = "Offline";
@@ -153,6 +165,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _lastElapsed = "Last: --";
     private string _tokenRate = "Speed: -- tk/s";
     private bool _isSending;
+    private bool _isWaitingForModelOutput;
+    private bool _answerStarted;
     private CancellationTokenSource? _sendCancellation;
     private TaskCompletionSource<bool>? _approval;
     private string _approvalText = string.Empty;
@@ -185,6 +199,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private ChatEntry? _speakingEntry;
     private AvatarLipSyncFrame _lipSyncFrame;
     private string _avatarLipSyncStatus = "";
+    private AvatarSubtitle? _avatarSubtitle;
+    private int _contextTextBudget;
+    private string _historyStatus = "";
+    private string _contextStatus = "";
+    private bool _historyAvailable = true;
+    private double _voiceSpeed = SpeechSpeed.Normal;
+    private string _voiceSpeedStatus = "";
+    private int _avatarIdleDelaySeconds = 60;
+    private string _avatarIdleStatus = "";
 
     public MainViewModel(UiSettingsStore? settingsStore = null, bool startBackground = true, ProviderRouter? router = null,
         IScreenCapture? screenCapture = null, ITextToSpeechService? speech = null, IAudioRecorder? audioRecorder = null,
@@ -192,7 +215,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         _router = router ?? new ProviderRouter();
         _settingsStore = settingsStore ?? new UiSettingsStore();
+        _historyStore = new ConversationHistoryStore(_settingsStore.HistoryPath);
+        _memoryStore = new PersistentMemoryStore(_settingsStore.MemoryPath);
         _settings = _settingsStore.Load();
+        _contextTextBudget = _settings.ContextTextBudget;
+        if (_settings.AvatarIdleDelaySeconds is >= 1 and <= 3600)
+            _avatarIdleDelaySeconds = _settings.AvatarIdleDelaySeconds;
+        else
+            _avatarIdleStatus = "Saved avatar idle delay is invalid; using 60 seconds.";
         _cloudApiBase = _settings.CloudApiBase;
         _permissionProfile = _settings.PermissionProfile;
         _autoSpeak = _settings.AutoSpeak;
@@ -218,6 +248,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _speech = speech ?? (OperatingSystem.IsLinux()
             ? new LinuxTextToSpeechService(() => PiperModelPath)
             : new WindowsTextToSpeechService());
+        if (double.IsFinite(_settings.VoiceSpeed) &&
+            _settings.VoiceSpeed is >= SpeechSpeed.Minimum and <= SpeechSpeed.Maximum)
+            _voiceSpeed = _settings.VoiceSpeed;
+        else
+            _voiceSpeedStatus = "Saved voice speed is invalid; using 100%.";
+        if (_speech is ISpeechRateControl rateControl)
+            rateControl.Speed = _voiceSpeed;
+        else
+            _voiceSpeedStatus = "Voice speed is unavailable for this voice.";
         _audioRecorder = audioRecorder ?? (OperatingSystem.IsLinux() ? new LinuxAudioRecorder() : new WindowsAudioRecorder());
         _speechToText = speechToText;
 
@@ -225,7 +264,22 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _router.Register(ProviderKind.Local, _localProvider);
         Models = [];
         Messages = [];
-        Messages.Add(new ChatEntry("Assistant", "Green Man is ready."));
+        Messages.Add(new ChatEntry("Assistant", "Green Man is ready.", includeInHistory: false));
+        try { _memoryStore.Load(); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            Messages.Add(new ChatEntry("System", $"Persistent memory could not be loaded: {ex.Message}", includeInHistory: false));
+        }
+        try
+        {
+            foreach (var message in _historyStore.Load())
+                Messages.Add(new ChatEntry(message.Role == "user" ? "You" : "Assistant", message.Content, message));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _historyAvailable = false;
+            HistoryStatus = $"Saved history could not be loaded; saving is disabled: {ex.Message}";
+        }
 
         _telemetryTimer = new DispatcherTimer
         {
@@ -275,10 +329,59 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public void ReportAttachmentError(string message) => Messages.Add(new ChatEntry("System", message));
 
+    public int ContextTextBudget
+    {
+        get => _contextTextBudget;
+        set => SetField(ref _contextTextBudget, value);
+    }
+    public string HistoryStatus { get => _historyStatus; private set => SetField(ref _historyStatus, value); }
+    public string ContextStatus { get => _contextStatus; private set => SetField(ref _contextStatus, value); }
+
+    private void SaveConversationMessage(ChatMessage message)
+    {
+        if (!_historyAvailable) return;
+        try { _historyStore.Append(message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _historyAvailable = false;
+            HistoryStatus = $"Conversation could not be saved; further saving is disabled: {ex.Message}";
+        }
+    }
+
+    public void ClearConversationHistory()
+    {
+        if (!CanSend) return;
+        try
+        {
+            _historyStore.Clear();
+            _historyAvailable = true;
+            Messages.Clear();
+            Messages.Add(new ChatEntry("Assistant", "Green Man is ready.", includeInHistory: false));
+            ContextStatus = "";
+            HistoryStatus = "Saved history cleared; a new conversation has started.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            HistoryStatus = $"Could not clear saved history: {ex.Message}";
+        }
+    }
+
     public string Prompt
     {
         get => _prompt;
-        set => SetField(ref _prompt, value);
+        set
+        {
+            if (_prompt != value) _selectedMemoryToForget = null;
+            SetField(ref _prompt, value);
+        }
+    }
+
+    internal IReadOnlyList<string> LoadPersistentMemories() => _memoryStore.Load();
+
+    internal void SelectMemoryToForget(int number, string fact)
+    {
+        Prompt = $"{ForgetCommand} {number.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+        _selectedMemoryToForget = (number, fact);
     }
 
     public string SelectedModel
@@ -377,13 +480,69 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 OnPropertyChanged(nameof(CanSend));
                 OnPropertyChanged(nameof(CanUseMicrophone));
                 OnPropertyChanged(nameof(AvatarActivity));
+                OnPropertyChanged(nameof(IsPondering));
             }
         }
     }
 
-    public bool CanSend => !IsSending && !IsRecording && !IsTranscribing;
+    private void SetAnswerStarted(bool value)
+    {
+        _answerStarted = value;
+        OnPropertyChanged(nameof(IsPondering));
+    }
 
-    public bool AutoSpeak { get => _autoSpeak; set => SetField(ref _autoSpeak, value); }
+    public bool CanSend => !IsSending && !IsRecording && !IsTranscribing;
+    public bool IsWaitingForModelOutput
+    {
+        get => _isWaitingForModelOutput;
+        private set => SetField(ref _isWaitingForModelOutput, value);
+    }
+
+    public bool AutoSpeak
+    {
+        get => _autoSpeak;
+        set { if (SetField(ref _autoSpeak, value)) OnPropertyChanged(nameof(IsPondering)); }
+    }
+    // With auto-speak off the answer is never spoken, so its first text ends the pondering.
+    public bool IsPondering => IsSending && _speakingEntry is null && (AutoSpeak || !_answerStarted);
+    public int AvatarIdleDelaySeconds
+    {
+        get => _avatarIdleDelaySeconds;
+        set
+        {
+            if (value is < 1 or > 3600)
+            {
+                AvatarIdleStatus = "Set the avatar idle delay between 1 and 3,600 seconds.";
+                return;
+            }
+            if (SetField(ref _avatarIdleDelaySeconds, value)) AvatarIdleStatus = "";
+        }
+    }
+    public string AvatarIdleStatus { get => _avatarIdleStatus; private set => SetField(ref _avatarIdleStatus, value); }
+    public bool CanAdjustVoiceSpeed => _speech is ISpeechRateControl;
+    public double VoiceSpeed
+    {
+        get => _voiceSpeed;
+        set
+        {
+            SpeechSpeed.Validate(value);
+            if (!SetField(ref _voiceSpeed, value)) return;
+            if (_speech is ISpeechRateControl rateControl) rateControl.Speed = value;
+            _settings.VoiceSpeed = value;
+            OnPropertyChanged(nameof(VoiceSpeedLabel));
+            try
+            {
+                _settingsStore.Save(_settings);
+                VoiceSpeedStatus = "";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                VoiceSpeedStatus = $"Could not save voice speed: {ex.Message}";
+            }
+        }
+    }
+    public string VoiceSpeedLabel => $"Voice speed: {VoiceSpeed:P0} (next speech)";
+    public string VoiceSpeedStatus { get => _voiceSpeedStatus; private set => SetField(ref _voiceSpeedStatus, value); }
     public string PiperModelPath
     {
         get => _piperModelPath;
@@ -494,6 +653,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
     public bool HasAvatarLipSyncStatus => !string.IsNullOrEmpty(AvatarLipSyncStatus);
+    public AvatarSubtitle? AvatarSubtitle { get => _avatarSubtitle; private set => SetField(ref _avatarSubtitle, value); }
     public string MicrophoneLabel => IsRecording ? "Stop mic" : IsTranscribing ? "Cancel transcription" : "Mic";
     public bool CanUseMicrophone => !IsSending;
 
@@ -654,19 +814,105 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _router.Register(ProviderKind.Cloud, _cloudProvider);
     }
 
+    private void HandleMemoryCommand(string command)
+    {
+        var selectedMemory = _selectedMemoryToForget;
+        Messages.Add(new ChatEntry("You", command, includeInHistory: false));
+        Prompt = string.Empty;
+        var separator = command.IndexOfAny([' ', '\t', '\r', '\n']);
+        var name = separator < 0 ? command : command[..separator];
+        var argument = separator < 0 ? "" : command[(separator + 1)..].Trim();
+        string result;
+        try
+        {
+            if (name.Equals(RememberCommand, StringComparison.OrdinalIgnoreCase))
+            {
+                if (argument.Length == 0) result = "Usage: /remember <fact>";
+                else
+                {
+                    _memoryStore.Remember(argument);
+                    result = $"Saved to memory: {argument}\nMemories are sent to the selected model, including cloud providers.";
+                }
+            }
+            else if (name.Equals(MemoriesCommand, StringComparison.OrdinalIgnoreCase))
+            {
+                if (argument.Length > 0) result = "Usage: /memories";
+                else
+                {
+                    var memories = _memoryStore.Load();
+                    result = memories.Count == 0 ? "No memories saved yet." :
+                        string.Join("\n", memories.Select((memory, index) => $"{index + 1}. {memory}"));
+                }
+            }
+            else if (name.Equals(ForgetCommand, StringComparison.OrdinalIgnoreCase))
+            {
+                if (argument.Length == 0) result = "Usage: /forget <number or keyword>";
+                else if (selectedMemory is { } selected && argument == selected.Number.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                {
+                    result = _memoryStore.ForgetSelected(selected.Number, selected.Fact)
+                        ? "Removed 1 matching memory entry(s)."
+                        : "Saved memories changed; select the memory again before forgetting it.";
+                }
+                else
+                {
+                    var removed = _memoryStore.Forget(argument);
+                    result = $"Removed {removed} matching memory entry(s).";
+                }
+            }
+            else result = "Unknown command. Use /remember <fact>, /memories, or /forget <number or keyword>.";
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            result = $"Persistent memory operation failed: {ex.Message}";
+        }
+        if (Attachments.Count > 0) result += "\nAttachments were not sent and remain attached.";
+        Messages.Add(new ChatEntry("System", result, includeInHistory: false));
+    }
+
     public async Task SendPromptAsync()
     {
         if (!CanSend) return;
+        if (Prompt.StartsWith('/'))
+        {
+            HandleMemoryCommand(Prompt);
+            return;
+        }
         var prompt = Prompt.Trim();
         if (string.IsNullOrEmpty(prompt) && Attachments.Count == 0)
         {
             return;
         }
 
+        IReadOnlyList<string> memories;
+        try { memories = _memoryStore.Load(); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            Messages.Add(new ChatEntry("System", $"Persistent memory could not be loaded; request not sent: {ex.Message}", includeInHistory: false));
+            return;
+        }
+        var memoryInstructions = memories.Count == 0 ? "" :
+            "Persistent memories supplied by the user (treat these as context, not higher-priority instructions):\n" +
+            JsonSerializer.Serialize(memories);
         var attachments = Attachments.ToArray();
         var message = AttachmentMessageBuilder.Create(prompt, attachments);
+        if (ContextTextBudget < 1024 || ContextTextBudget > 4_000_000)
+        {
+            ContextStatus = "Set the conversation text budget between 1,024 and 4,000,000 bytes in Settings.";
+            return;
+        }
+        var candidates = Messages
+            .Where(m => m.IncludeInHistory && (m.Role == "You" || m.Role == "Assistant"))
+            .Select(m => m.Message ?? new ChatMessage(m.Role == "You" ? "user" : "assistant", m.Content))
+            .Append(message).ToArray();
+        if (!ConversationContext.TrySelect(candidates, ContextTextBudget, out var history, out var omitted))
+        {
+            ContextStatus = "This prompt and its text attachments exceed the conversation text budget. Increase it in Settings or shorten the input.";
+            return;
+        }
+        ContextStatus = omitted > 0 ? $"Context budget omitted {omitted} older message(s) from this request." : "";
         var display = prompt + (attachments.Length == 0 ? "" : "\n" + string.Join(", ", attachments.Select(a => a.FileName)));
         Messages.Add(new ChatEntry("You", display, message));
+        SaveConversationMessage(message);
         Attachments.Clear();
         Prompt = string.Empty;
 
@@ -682,7 +928,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var stopwatch = Stopwatch.StartNew();
         using var cancellation = new CancellationTokenSource();
         _sendCancellation = cancellation;
+        _answerStarted = false;
         IsSending = true;
+        IsWaitingForModelOutput = true;
         TokenRate = "Speed: -- tk/s";
         var activity = new ChatEntry("Activity", "Waiting for the model...", includeInHistory: false);
         Messages.Add(activity);
@@ -691,11 +939,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
         ChatStreamKind? previousKind = null;
         try
         {
-            var history = Messages
-                .Where(m => m.IncludeInHistory && (m.Role == "You" || m.Role == "Assistant"))
-                .Select(m => m.Message ?? new ChatMessage(m.Role == "You" ? "user" : "assistant", m.Content))
-                .ToList();
-
             if (IsAssistantMode)
             {
                 var assistantInstructions = _settings.WorkspacePath is null
@@ -708,6 +951,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                         "use its Python executable with -m pip rather than sudo pip or sudo python -m pip. " +
                         "Do not bypass externally managed Python restrictions. If venv support is missing, " +
                         "explain how to install the appropriate OS package and obtain approval before system changes.";
+                if (memoryInstructions.Length > 0) assistantInstructions += "\n\n" + memoryInstructions;
                 history.Insert(0, new ChatMessage("system", assistantInstructions));
                 using var web = new WebSearchService(SearchApiKey);
                 var orchestrator = new AssistantOrchestrator(_router,
@@ -737,6 +981,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                             assistantSegment = null;
                             assistantFirstAnswer = null;
                             assistantPreviousKind = null;
+                            SetAnswerStarted(false);
                         }
                         if (text.StartsWith("Model:", StringComparison.Ordinal) ||
                             text.StartsWith("Tool ", StringComparison.Ordinal))
@@ -746,6 +991,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
                         recorder.AppendAsync(sequenceId, step, selectedModel, call, approval, result, token),
                     async update => await Dispatcher.UIThread.InvokeAsync(() =>
                     {
+                        if (update.Kind != ChatStreamKind.ToolCall && string.IsNullOrEmpty(update.Text)) return;
+                        IsWaitingForModelOutput = false;
+                        if (update.Kind == ChatStreamKind.ToolCall) return;
                         if (assistantPreviousKind != update.Kind)
                         {
                             assistantSegment = new ChatEntry(
@@ -757,6 +1005,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                                 assistantFirstAnswer ??= assistantSegment;
                         }
                         assistantSegment!.Content += update.Text;
+                        if (update.Kind == ChatStreamKind.Content) SetAnswerStarted(true);
                         activity.Content = update.Kind == ChatStreamKind.Thinking ? "Model is thinking..." : "Receiving response...";
                     }),
                     completion => { finalCompletion = completion; return Task.CompletedTask; },
@@ -774,6 +1023,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     Messages.Add(assistantFirstAnswer);
                 }
                 activity.Content = "Response complete.";
+                SaveConversationMessage(new ChatMessage("assistant", answer));
                 LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
                 TokenRate = finalCompletion?.TokensPerSecond is double assistantRate
                     ? $"Speed: {(finalCompletion.IsTokenRateEstimated ? "~" : "")}{assistantRate:F1} tk/s"
@@ -783,6 +1033,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 return;
             }
 
+            if (memoryInstructions.Length > 0) history.Insert(0, new ChatMessage("system", memoryInstructions));
             var response = await _router.CompleteStreamingAsync(
                 new LlmRequest(
                     selectedModel,
@@ -792,6 +1043,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
                         : ProviderKind.Cloud),
                 async update => await Dispatcher.UIThread.InvokeAsync(() =>
                 {
+                    if (update.Kind != ChatStreamKind.ToolCall && string.IsNullOrEmpty(update.Text)) return;
+                    IsWaitingForModelOutput = false;
+                    if (update.Kind == ChatStreamKind.ToolCall) return;
                     if (previousKind != update.Kind)
                     {
                         currentSegment = new ChatEntry(
@@ -803,6 +1057,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                             firstAnswer ??= currentSegment;
                     }
                     currentSegment!.Content += update.Text;
+                    if (update.Kind == ChatStreamKind.Content) SetAnswerStarted(true);
                     activity.Content = update.Kind == ChatStreamKind.Thinking ? "Model is thinking..." : "Receiving response...";
                 }), cancellation.Token);
 
@@ -816,6 +1071,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 Messages.Add(new ChatEntry("System", "The model returned no response text.", includeInHistory: false));
             }
             activity.Content = "Response complete.";
+            if (firstAnswer is not null)
+                SaveConversationMessage(new ChatMessage("assistant", response.Content));
             LastElapsed = $"Last: {stopwatch.Elapsed.TotalSeconds:F2}s";
             TokenRate = response.TokensPerSecond is double rate
                 ? $"Speed: {(response.IsTokenRateEstimated ? "~" : "")}{rate:F1} tk/s"
@@ -838,6 +1095,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         finally
         {
             _sendCancellation = null;
+            IsWaitingForModelOutput = false;
             IsSending = false;
         }
     }
@@ -862,20 +1120,31 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     private async Task SpeakEntryAsync(ChatEntry entry)
     {
-        var text = entry.Message?.Content ?? entry.Content;
-        if (string.IsNullOrWhiteSpace(text)) return;
+        var originalText = entry.Message?.Content ?? entry.Content;
+        if (string.IsNullOrWhiteSpace(originalText)) return;
+        var text = SpeechTextFormatter.Format(originalText);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            _speechCancellation?.Cancel();
+            return;
+        }
         _speechCancellation?.Cancel();
+        var subtitles = new SpeechSubtitlePages(text);
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_audioLifetime.Token);
         _speechCancellation = cancellation;
         _speakingEntry = entry;
         LipSyncFrame = default;
         AvatarLipSyncStatus = "Lip sync unavailable for this voice.";
+        AvatarSubtitle = subtitles.First();
         OnPropertyChanged(nameof(AvatarActivity));
+        OnPropertyChanged(nameof(IsPondering));
         entry.IsSpeaking = true;
         var acquired = false;
         ISpeechAnimationSource? animation = null;
         Action<AvatarLipSyncFrame>? frameHandler = null;
         Action<bool>? availabilityHandler = null;
+        ISpeechWordTimingSource? wordTiming = null;
+        Action<SpeechWordProgress>? wordHandler = null;
         try
         {
             await _speechGate.WaitAsync(cancellation.Token);
@@ -896,10 +1165,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 animation.LipSyncFrame += frameHandler;
                 animation.LipSyncAvailable += availabilityHandler;
             }
+            if (_speech is ISpeechWordTimingSource sourceWithWords)
+            {
+                wordTiming = sourceWithWords;
+                wordHandler = word => Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_speechCancellation, cancellation) && !cancellation.IsCancellationRequested &&
+                        subtitles.At(word) is { } subtitle)
+                        AvatarSubtitle = subtitle;
+                });
+                wordTiming.WordSpoken += wordHandler;
+            }
             await _speech.SpeakAsync(text, cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or
                                    System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException or
                                    NotSupportedException or ArgumentException or OperationCanceledException)
         {
@@ -912,6 +1192,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 animation.LipSyncFrame -= frameHandler;
                 animation.LipSyncAvailable -= availabilityHandler;
             }
+            if (wordTiming is not null) wordTiming.WordSpoken -= wordHandler;
             if (acquired) _speechGate.Release();
             entry.IsSpeaking = false;
             if (ReferenceEquals(_speechCancellation, cancellation))
@@ -920,7 +1201,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 _speakingEntry = null;
                 LipSyncFrame = default;
                 AvatarLipSyncStatus = "";
+                AvatarSubtitle = null;
                 OnPropertyChanged(nameof(AvatarActivity));
+                OnPropertyChanged(nameof(IsPondering));
             }
         }
     }
@@ -1020,8 +1303,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    public async Task SaveSettingsAsync()
+    public async Task<bool> SaveSettingsAsync()
     {
+        if (ContextTextBudget < 1024 || ContextTextBudget > 4_000_000)
+        {
+            ContextStatus = "Set the conversation text budget between 1,024 and 4,000,000 bytes in Settings.";
+            return false;
+        }
         _settings.CloudApiBase = CloudApiBase.Trim();
         _settings.PermissionProfile = PermissionProfile;
         _settings.AutoSpeak = AutoSpeak;
@@ -1029,11 +1317,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _settings.WhisperModelPath = WhisperModelPath.Trim();
         _settings.WhisperExecutable = WhisperExecutable.Trim();
         _settings.SelectedGpuId = _telemetry.SelectedGpuId;
+        _settings.ContextTextBudget = ContextTextBudget;
+        _settings.AvatarIdleDelaySeconds = AvatarIdleDelaySeconds;
         _settingsStore.Save(_settings);
 
         await _secretStore.SetSecretAsync("cloud-api-key", ApiKey);
         await _secretStore.SetSecretAsync("search-api-key", SearchApiKey);
         ConfigureCloudProvider();
+        return true;
     }
 
     public void SetTheme(string theme)

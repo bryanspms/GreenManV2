@@ -27,6 +27,7 @@ public partial class MainWindow : Window
         _viewModel = viewModel;
         InitializeComponent();
         DataContext = _viewModel;
+        AvatarWindow.TrackMouseActivity(this, () => _avatarWindow?.RecordMouseActivity());
         _isDark = _viewModel.ThemeVariant.Equals("Dark", StringComparison.OrdinalIgnoreCase);
         ApplyTheme();
         WireUi();
@@ -72,6 +73,21 @@ public partial class MainWindow : Window
         var refreshPiperVoicesButton = this.FindControl<Button>("RefreshPiperVoicesButton");
         var refreshGpusButton = this.FindControl<Button>("RefreshGpusButton");
         var avatarButton = this.FindControl<Button>("AvatarButton");
+        var clearHistoryButton = this.FindControl<Button>("ClearHistoryButton");
+        var confirmClearHistoryButton = this.FindControl<Button>("ConfirmClearHistoryButton");
+        var cancelClearHistoryButton = this.FindControl<Button>("CancelClearHistoryButton");
+        var clearHistoryConfirmation = this.FindControl<StackPanel>("ClearHistoryConfirmation");
+
+        if (clearHistoryButton is not null && clearHistoryConfirmation is not null)
+            clearHistoryButton.Click += (_, _) => clearHistoryConfirmation.IsVisible = true;
+        if (cancelClearHistoryButton is not null && clearHistoryConfirmation is not null)
+            cancelClearHistoryButton.Click += (_, _) => clearHistoryConfirmation.IsVisible = false;
+        if (confirmClearHistoryButton is not null && clearHistoryConfirmation is not null)
+            confirmClearHistoryButton.Click += (_, _) =>
+            {
+                _viewModel.ClearConversationHistory();
+                clearHistoryConfirmation.IsVisible = false;
+            };
 
         if (workspaceButton is not null)
             workspaceButton.Click += async (_, _) => await SelectWorkspaceAsync();
@@ -90,8 +106,19 @@ public partial class MainWindow : Window
 
         if (promptInput is not null)
         {
+            PromptSpellCheck.Initialize(promptInput, message =>
+                _viewModel.ReportAttachmentError($"Spell checking unavailable: {message}"));
+            var suggestions = new PromptCommandSuggestions(promptInput,
+                this.FindControl<Avalonia.Controls.Primitives.Popup>("SlashSuggestionPopup")!,
+                this.FindControl<Border>("SlashSuggestionBorder")!,
+                this.FindControl<ListBox>("SlashSuggestionList")!, _viewModel);
             promptInput.AddHandler(KeyDownEvent, async (_, e) =>
             {
+                if (suggestions.HandleKey(e))
+                {
+                    e.Handled = true;
+                    return;
+                }
                 if (e.Key == Key.V && e.KeyModifiers == KeyModifiers.Control)
                 {
                     e.Handled = true;
@@ -161,8 +188,8 @@ public partial class MainWindow : Window
         {
             saveSettingsButton.Click += async (_, _) =>
             {
-                await _viewModel.SaveSettingsAsync();
-                settingsPanel.IsVisible = false;
+                if (await _viewModel.SaveSettingsAsync())
+                    settingsPanel.IsVisible = false;
             };
         }
 
@@ -175,6 +202,9 @@ public partial class MainWindow : Window
                 ApplyTheme();
             };
         }
+
+        if (chatScrollViewer is not null)
+            Opened += (_, _) => Dispatcher.UIThread.Post(chatScrollViewer.ScrollToEnd, DispatcherPriority.Background);
 
         void ScrollChatToEnd()
         {
@@ -217,11 +247,20 @@ public partial class MainWindow : Window
             new Binding(nameof(MainViewModel.AvatarActivity)) { Source = _viewModel });
         var lipBinding = renderer.Bind(HologramAvatarControl.LipSyncProperty,
             new Binding(nameof(MainViewModel.LipSyncFrame)) { Source = _viewModel });
+        var idleBinding = renderer.Bind(HologramAvatarControl.IdleDelaySecondsProperty,
+            new Binding(nameof(MainViewModel.AvatarIdleDelaySeconds)) { Source = _viewModel });
+        var waitingBinding = renderer.Bind(HologramAvatarControl.IsWaitingForModelOutputProperty,
+            new Binding(nameof(MainViewModel.IsWaitingForModelOutput)) { Source = _viewModel });
+        var ponderingBinding = renderer.Bind(HologramAvatarControl.IsPonderingProperty,
+            new Binding(nameof(MainViewModel.IsPondering)) { Source = _viewModel });
         var window = new AvatarWindow(renderer, _viewModel);
         window.Closed += (_, _) =>
         {
             stateBinding.Dispose();
             lipBinding.Dispose();
+            idleBinding.Dispose();
+            waitingBinding.Dispose();
+            ponderingBinding.Dispose();
             if (ReferenceEquals(_avatarWindow, window)) _avatarWindow = null;
         };
         try
@@ -234,6 +273,7 @@ public partial class MainWindow : Window
             _avatarWindow = null;
             stateBinding.Dispose();
             lipBinding.Dispose();
+            idleBinding.Dispose();
             _viewModel.ReportAttachmentError($"Could not open avatar window: {ex.Message}");
         }
     }
